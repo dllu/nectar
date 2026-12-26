@@ -38,6 +38,7 @@ import tifffile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import row_calibration
+from dark_calibration import dark_for_capture, read_capture_settings
 from image_processing import (
     CAMERA_D65_NEUTRAL,
     COLOR_CORRECTION,
@@ -226,21 +227,6 @@ def resolve_flip_output_180(
         return bool(override)
     captured_at = parse_capture_datetime(Path(capture_dir))
     return captured_at is not None and captured_at.year >= 2026
-
-
-def read_capture_settings(capture_dir: Path) -> dict[str, str]:
-    try:
-        settings = (capture_dir / "capture_settings.txt").read_text(
-            encoding="utf-8"
-        )
-    except (OSError, UnicodeError):
-        return {}
-    result = {}
-    for line in settings.splitlines():
-        key, separator, value = line.partition("=")
-        if separator:
-            result.setdefault(key.strip(), value.strip())
-    return result
 
 
 def parse_exposure_time(capture_dir: Path) -> tuple[int, int] | None:
@@ -3338,6 +3324,8 @@ def estimate_white_balance(
     mean_of_means = np.mean(means)
     with np.errstate(divide="ignore", invalid="ignore"):
         white_balance = mean_of_means / means
+    if np.any(means <= 0):
+        return np.ones(3, dtype=np.float32)
     white_balance[~np.isfinite(white_balance)] = 1.0
     return white_balance.astype(np.float32)
 
@@ -5959,6 +5947,8 @@ def process_preview(
     justify_padding: str = "random",
     vibration_compensation: bool = True,
     calibrate_rows: bool = True,
+    dark_profile: Path | None = None,
+    subtract_dark: bool = True,
     auto_shadow: bool = True,
     low_light: bool = False,
     vibration_rows: int = DEFAULT_GROUND_ROWS,
@@ -6053,9 +6043,25 @@ def process_preview(
     scan_width = capture_width if selected is None else int(frame_widths[selected].sum())
     bytes_per_bayer_column = 2 * 4096 * np.dtype(np.uint16).itemsize
     store = RawFrameStore(raw_cache_bytes, scan_width * bytes_per_bayer_column)
+    dark = dark_for_capture(g, dark_profile) if subtract_dark else None
+    if dark is not None:
+        # Legacy row and shadow estimators model a table that was already
+        # subtracted in-camera. They would double-correct a measured dark.
+        calibrate_rows = auto_shadow = False
+        if show_progress:
+            print(f"using dark {dark.metadata['dark_id']} at {dark.metadata['temperature_c']} °C")
+
+    def read_frame(path, **kwargs):
+        raw = store.read(path, **kwargs)
+        return raw if dark is None else dark.subtract(raw)
+
     row_samples = []
     for path in progress(scan_bins, desc="scanning raw frames", show=show_progress):
         raw = load_raw_frame(path, rows=4096)
+        # Cache the unmodified sensor words, including for the compressed path.
+        store.remember(path, raw)
+        if dark is not None:
+            raw = dark.subtract(raw)
         if calibrate_rows:
             sample = row_calibration.sample_rows(raw_channels(raw))
             if sample is not None:
@@ -6063,7 +6069,6 @@ def process_preview(
         peak, down_peak, black, white = _scan_frame_levels(
             raw, downsample_steps, ENABLE_COLUMN_JITTER_CORRECTION
         )
-        store.remember(path, raw)
         max_green = max(max_green, peak)
         max_green_down = max(max_green_down, down_peak)
         if black is not None:
@@ -6086,7 +6091,7 @@ def process_preview(
         )
 
     motion_cache = FileDataCache(
-        scan_bins, dtype=np.uint16, rows=4096, read_frame=store.read
+        scan_bins, dtype=np.uint16, rows=4096, read_frame=read_frame
     )
     motion_green = ChannelView(motion_cache, row_offset=1, col_offset=1)
     other_green = ChannelView(motion_cache, row_offset=0, col_offset=0)
@@ -6128,11 +6133,11 @@ def process_preview(
     recovery_balance = None
     if neutral_reference is None:
         white_balance = estimate_white_balance(
-            selected_bins, show_progress=show_progress, read_frame=store.read
+            selected_bins, show_progress=show_progress, read_frame=read_frame
         )
         if auto_shadow:
             shadow_profile, recovery_balance = estimate_shadow_calibration(
-                selected_bins, white_balance, read_frame=store.read
+                selected_bins, white_balance, read_frame=read_frame
             )
             if show_progress and shadow_profile is not None:
                 print(f"linear shadow recovery: peak green phase gap {shadow_profile.max():.0f}")
@@ -6147,12 +6152,12 @@ def process_preview(
         white_balance,
         neutral_reference=neutral_reference,
         show_progress=show_progress,
-        read_frame=store.read,
+        read_frame=read_frame,
     )
 
     # lazily load binary data across selected files without full-memory concatenation
     data = FileDataCache(
-        selected_bins, dtype=np.uint16, rows=4096, read_frame=store.read
+        selected_bins, dtype=np.uint16, rows=4096, read_frame=read_frame
     )
 
     base_red = ChannelView(data, row_offset=0, col_offset=1)
@@ -6367,7 +6372,7 @@ def process_preview(
     background_channels = None
     if justify_padding == "original":
         background_data = FileDataCache(
-            bins, dtype=np.uint16, rows=data.height, read_frame=store.read
+            bins, dtype=np.uint16, rows=data.height, read_frame=read_frame
         )
         background_channels = tuple(
             ChannelView(background_data, row_offset=row, col_offset=col)
@@ -6613,6 +6618,15 @@ def _parse_args(argv=None):
         default=ENABLE_COLUMN_JITTER_CORRECTION,
         help="enable the clipping-aware vertical-stripe correction",
     )
+    dark_group = parser.add_mutually_exclusive_group()
+    dark_group.add_argument(
+        "--dark-profile", type=Path,
+        help="use a matching lens-cap profile instead of the one bundled with the capture",
+    )
+    dark_group.add_argument(
+        "--no-dark", action="store_true",
+        help="skip dark subtraction for diagnostics",
+    )
     parser.add_argument(
         "--row-calibration",
         action=argparse.BooleanOptionalAction,
@@ -6779,6 +6793,10 @@ def main(argv=None):
             print("skipping directory", candidate)
 
     process_kwargs = {"output_dir": output_dir}
+    if args.dark_profile is not None:
+        process_kwargs["dark_profile"] = args.dark_profile.expanduser()
+    if args.no_dark:
+        process_kwargs["subtract_dark"] = False
     if not args.row_calibration:
         process_kwargs["calibrate_rows"] = False
     if args.low_light:

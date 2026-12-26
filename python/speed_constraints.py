@@ -22,6 +22,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from dark_calibration import DarkProfile, dark_for_capture
 from image_processing import display_tone_lut
 from raw_io import annotation_column_stride, circle_dimension_sigma, load_raw_frame
 from PySide6.QtCore import QPointF, QRectF, Qt, QThread, QTimer, Signal
@@ -245,6 +246,7 @@ def decode_raw_frame(
     first: int = 0,
     stop: int | None = None,
     stride: int = 1,
+    dark: DarkProfile | None = None,
 ) -> np.ndarray:
     """Return one Bayer-binned frame as an RGB uint8 display image."""
     raw = load_raw_frame(
@@ -252,6 +254,8 @@ def decode_raw_frame(
         rows=frame_rows,
         columns=frame.raw_columns,
     )
+    if dark is not None:
+        raw = np.maximum(dark.subtract(raw), 0).astype(np.uint16)
     height = frame_rows // BAYER_BIN
     if stop is None:
         stop = frame.display_columns
@@ -370,12 +374,15 @@ def load_capture_data(
         (capture.image_height, capture.total_width, 3),
         dtype=np.uint8,
     )
+    dark = dark_for_capture(capture.frames[0].path.parent)
     total_frames = len(capture.frames)
     progress_stride = max(1, total_frames // 500)
     for index, frame in enumerate(capture.frames):
         if cancelled is not None and cancelled():
             return None
-        rgb[:, frame.x_start : frame.x_end] = decode_raw_frame(frame, capture.frame_rows)
+        rgb[:, frame.x_start : frame.x_end] = decode_raw_frame(
+            frame, capture.frame_rows, dark=dark
+        )
         completed = index + 1
         if progress is not None and (
             completed == total_frames or completed % progress_stride == 0

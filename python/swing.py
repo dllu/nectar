@@ -50,6 +50,7 @@ from postprocess import (
     write_linear_dng,
 )
 from raw_io import load_raw_frame
+from dark_calibration import dark_for_capture
 
 
 DEFAULT_CAPTURE = Path("/mnt/dataz/pictures/linescan/2026-09-03-00-31-12")
@@ -75,6 +76,7 @@ DEFAULT_PIVOT_OFFSET = 200.0  # modest visual correction downward from the fit
 class Capture:
     def __init__(self, directory: Path):
         self.directory = directory.expanduser().resolve()
+        self.dark = dark_for_capture(self.directory)
         self.paths = sorted(
             self.directory.glob("*.bin"),
             key=lambda p: [int(s) if s.isdigit() else s for s in re.split(r"(\d+)", p.name)],
@@ -99,7 +101,7 @@ class Capture:
             result[:, 2 * (a - start):2 * (b - start)] = raw[
                 :, 2 * (a - self.starts[i]):2 * (b - self.starts[i])
             ]
-        return result
+        return result if self.dark is None else self.dark.subtract(result)
 
 
 @dataclass(frozen=True)
@@ -359,7 +361,10 @@ def write_overview(capture: Capture, centers: np.ndarray, output: Path) -> None:
     # One global area resize keeps time coordinates accurate for variable chunks.
     small = np.empty((512, capture.width, 3), dtype=np.uint8)
     for i, path in enumerate(capture.paths):
-        r, g1, g2, b = raw_channels(load_raw_frame(path, rows=SENSOR_ROWS))
+        raw = load_raw_frame(path, rows=SENSOR_ROWS)
+        if capture.dark is not None:
+            raw = np.maximum(capture.dark.subtract(raw), 0)
+        r, g1, g2, b = raw_channels(raw)
         rgb = np.stack((r, (g1.astype(np.float32) + g2) / 2, b), axis=2)
         small[:, capture.starts[i]:capture.starts[i + 1]] = (
             cv2.resize(rgb, (r.shape[1], 512), interpolation=cv2.INTER_AREA) / 256
