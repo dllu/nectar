@@ -133,7 +133,10 @@ class SpeedConstraintsTest(unittest.TestCase):
             self.write_frame(root / "im000000.bin", self.make_raw_frame())
             capture = CaptureSequence.discover(root, frame_rows=self.FRAME_ROWS)
             document = AnnotationDocument(
-                circles=[CircleConstraint("circle_001", 0.25, 0.5, 1.5, 1.25, 8)],
+                circles=[
+                    CircleConstraint("circle_001", 0.25, 0.5, 1.5, 1.25, 8),
+                    CircleConstraint("logo", 0.1, 0.2, 1.25, 1.5, 1, 0.4),
+                ],
                 width_groups=[
                     WidthGroup(
                         "width_group_001",
@@ -154,6 +157,8 @@ class SpeedConstraintsTest(unittest.TestCase):
             payload = json.loads(path.read_text(encoding="utf-8"))
 
             self.assertEqual(loaded.circles, document.circles)
+            self.assertNotIn("dimension_sigma_pixels", payload["circles"][0])
+            self.assertEqual(payload["circles"][1]["dimension_sigma_pixels"], 0.4)
             self.assertEqual(loaded.width_groups, document.width_groups)
             self.assertEqual(loaded.cut_positions[1].column_stride, 2)
             self.assertEqual(loaded.width_groups[0].name, "Train windows")

@@ -23,7 +23,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from image_processing import display_tone_lut
-from raw_io import annotation_column_stride, load_raw_frame
+from raw_io import annotation_column_stride, circle_dimension_sigma, load_raw_frame
 from PySide6.QtCore import QPointF, QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
@@ -445,6 +445,7 @@ class CircleConstraint:
     width: float
     height: float
     column_stride: int = 1
+    dimension_sigma_pixels: float | None = None
 
     @property
     def center(self) -> QPointF:
@@ -522,6 +523,7 @@ class AnnotationDocument:
                     width=width,
                     height=height,
                     column_stride=annotation_column_stride(entry),
+                    dimension_sigma_pixels=circle_dimension_sigma(entry),
                 )
             )
             circle_ids.add(identifier)
@@ -641,6 +643,10 @@ class AnnotationDocument:
                 {
                     "id": circle.id,
                     "column_stride": circle.column_stride,
+                    **(
+                        {"dimension_sigma_pixels": circle.dimension_sigma_pixels}
+                        if circle.dimension_sigma_pixels is not None else {}
+                    ),
                     "bounds": {
                         "x": _rounded(circle.x),
                         "y": _rounded(circle.y),
@@ -2274,8 +2280,11 @@ class SpeedConstraintWindow(QMainWindow):
         )
         if circle is None:
             return
-        if not math.isclose(circle.width, rect.width()):
+        width_changed = not math.isclose(circle.width, rect.width())
+        if width_changed:
             circle.column_stride = self.view.column_stride
+        if width_changed or not math.isclose(circle.height, rect.height()):
+            circle.dimension_sigma_pixels = None
         circle.x, circle.y = rect.x(), rect.y()
         circle.width, circle.height = rect.width(), rect.height()
         self._populate_lists(("circle", identifier))

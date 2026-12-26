@@ -50,7 +50,12 @@ from image_processing import (
     shadow_phase_profile,
     apply_color_transform,
 )
-from raw_io import RawFrameStore, annotation_column_stride, load_raw_frame
+from raw_io import (
+    RawFrameStore,
+    annotation_column_stride,
+    circle_dimension_sigma,
+    load_raw_frame,
+)
 from vibration import (
     DEFAULT_GROUND_ROWS,
     MIN_GROUND_ROWS,
@@ -746,6 +751,7 @@ class CircleSpeedConstraint:
     width: float
     height: float
     column_stride: int = 1
+    dimension_sigma_pixels: float | None = None
 
     @property
     def center_x(self) -> float:
@@ -761,12 +767,15 @@ class CircleSpeedConstraint:
         return self.width / (2.0 * self.height)
 
     @property
+    def diameter_sigma(self) -> float:
+        return self.dimension_sigma_pixels or SPEED_ANNOTATION_DIMENSION_SIGMA_PIXELS
+
+    @property
     def log_speed_sigma(self) -> float:
         """Propagate pixel-scale diameter uncertainty into the speed ratio."""
-        dimension_sigma = SPEED_ANNOTATION_DIMENSION_SIGMA_PIXELS
         return math.hypot(
-            dimension_sigma * self.column_stride / self.width,
-            dimension_sigma / self.height,
+            self.diameter_sigma * self.column_stride / self.width,
+            self.diameter_sigma / self.height,
         )
 
 
@@ -822,6 +831,7 @@ class ManualSpeedConstraints:
                 circle.width,
                 circle.height,
                 circle.column_stride,
+                circle.dimension_sigma_pixels,
             )
             for circle in self.circles
             if 0.0 <= circle.center_x - x_offset <= local_width - 1
@@ -944,7 +954,8 @@ def load_manual_speed_constraints(
             raise ValueError(f"circles[{index}] width and height must be positive")
         circles.append(
             CircleSpeedConstraint(
-                identifier, x, y, width, height, annotation_column_stride(entry)
+                identifier, x, y, width, height, annotation_column_stride(entry),
+                circle_dimension_sigma(entry),
             )
         )
 
@@ -2432,6 +2443,7 @@ def _speed_constraint_diagnostics(
                 "id": circle.identifier,
                 "x": circle.center_x,
                 "target_speed_magnitude": target,
+                "dimension_sigma_pixels": circle.diameter_sigma,
                 "log_speed_sigma": circle.log_speed_sigma,
                 "correlation_speed_magnitude": base_speed,
                 "refined_speed_magnitude": refined_speed,
@@ -4963,6 +4975,45 @@ def build_equal_output_chunk_ranges(
     return ranges
 
 
+def paired_car_output_ranges(
+    sample_positions, constraints: ManualSpeedConstraints
+) -> tuple[list[tuple[int, int]], int] | None:
+    """Center each row on a gangway only for an exact two-segment-per-cut chain."""
+    cuts = constraints.cut_positions
+    segments = sorted(
+        (s.x1, s.x2) for group in constraints.width_groups for s in group.segments
+    )
+    if len(cuts) < 3 or len(segments) != 2 * (len(cuts) - 1):
+        return None
+    if segments[0][0] < cuts[0] or segments[-1][1] > cuts[-1]:
+        return None
+    if any(a[1] != b[0] for a, b in zip(segments, segments[1:])):
+        return None
+    joins = [end for _, end in segments[:-1]]
+    if tuple(joins[1::2]) != cuts[1:-1]:
+        return None
+
+    # Measure in corrected output pixels, including the lead beyond each cab.
+    # Neighboring rows overlap without changing the native sampling scale.
+    try:
+        halves = build_cut_aligned_output_ranges(
+            sample_positions, [cuts[0], *joins, cuts[-1]]
+        )
+    except ValueError:
+        # A join can round to the same output sample as a valid row cut.
+        return None
+    radius = max(stop - start for start, stop in halves)
+    centers = [stop for _, stop in halves[::2]]
+    start, stop = halves[0][0], halves[-1][1]
+    if centers[1] - radius < start or centers[-2] + radius > stop:
+        return None
+    # The existing edge padder supplies any missing outside background.
+    return [
+        (max(start, center - radius), min(stop, center + radius))
+        for center in centers
+    ], 2 * radius
+
+
 def build_padded_cut_output_ranges(
     chunk_ranges: list[tuple[int, int]],
 ) -> tuple[list[tuple[int, int]], int]:
@@ -6380,9 +6431,15 @@ def process_preview(
             )
         unpadded_widths = [stop - start for start, stop in chunk_ranges]
         if pad_output_to_equal_widths:
-            chunk_ranges, padded_output_width = build_padded_cut_output_ranges(
-                chunk_ranges
-            )
+            paired = paired_car_output_ranges(sample_positions, local_constraints)
+            if paired is None:
+                chunk_ranges, padded_output_width = build_padded_cut_output_ranges(
+                    chunk_ranges
+                )
+            else:
+                chunk_ranges, padded_output_width = paired
+                if show_progress:
+                    print("centering padded car pairs on their annotated gangways")
         if justify:
             chunk_ranges, padded_output_width = justify_cut_output_ranges(
                 sample_positions, chunk_ranges, local_constraints.cut_strides
@@ -6624,7 +6681,8 @@ def _parse_args(argv=None):
         action=argparse.BooleanOptionalAction,
         default=False,
         help=(
-            "keep annotated cuts and pad their corrected slices to the widest one"
+            "pad slices to a common width, centering annotated pairs of cars "
+            "on their shared gangways"
         ),
     )
     parser.add_argument(

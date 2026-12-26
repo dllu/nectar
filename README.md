@@ -64,10 +64,14 @@ in the capture directory; an existing file is loaded when the tool starts.
 `preview.py` loads that file automatically. Circle and equal-width annotations
 refine the correlation-derived speed spline without changing its direction,
 using a fixed, uniformly spaced spline basis. Each equal-width group has a
-jointly fitted common output width. The dimension uncertainty is 2.5 displayed
+jointly fitted common output width. The default dimension uncertainty is 2.5 displayed
 pixels. For example, at 1/8 it is 20 Bayer columns horizontally and 2.5 Bayer
 rows vertically. The editor records the stride for each annotation and saves
 its coordinates at the original Bayer scale. Older annotations use stride 1.
+For a measured ellipse, an optional positive `dimension_sigma_pixels` on the
+circle in JSON sets the uncertainty of each diameter in displayed pixels.
+Resizing the ellipse by hand restores the default.
+
 Sequence positions replace motion-region detection and define one output
 DNG/JPEG per adjacent pair. The first and last positions also bound speed
 fitting: only complete correlation windows inside those bounds are eligible.
@@ -78,8 +82,16 @@ to render with the legacy automatic behavior for comparison. Pass
 `--equal-length-chunks` to use only the first
 and last annotated positions and split that corrected output range into nearly
 equal chunks smaller than `OUTPUT_CHUNK_TARGET`, ignoring intermediate cut
-positions. Pass `--pad-output-to-equal-widths` instead to retain every annotated
-cut and pad the resulting slices to the width of the widest one.
+positions. Pass `--pad-output-to-equal-widths` to retain every annotated cut
+and pad slices to the width of the widest one.
+
+For two cars per row, this padding mode can align all the central gangways.
+Annotate one continuous chain of whole-car segments, placing cabs in their
+own equal-width group. Set the interior cuts exactly at every second join
+and leave some background beyond both noses. With exactly two segments per
+row the renderer centers each pair on its shared join. It uses twice the
+longest half-row width, including the lead space, and overlaps adjacent rows
+without stretching them.
 
 Pass `--justify` to give all full-resolution DNG and JPEG slices a common
 width. The stacked JPEG uses the same slices at half resolution. The fit keeps

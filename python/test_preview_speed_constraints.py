@@ -44,6 +44,32 @@ class PreviewSpeedConstraintsTest(unittest.TestCase):
         self.assertAlmostEqual(long_segment.log_width_sigma, sigma / 1000.0)
         self.assertLess(long_segment.log_width_sigma, short_segment.log_width_sigma)
 
+    def test_measured_diameter_uncertainty_survives_roi_translation(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            frame = root / "im000000.bin"
+            np.zeros((128, 4096), dtype="<u2").tofile(frame)
+            circle = {
+                "id": "logo", "column_stride": 2, "dimension_sigma_pixels": 0.4,
+                "bounds": {"x": 12, "y": 100, "width": 30, "height": 50},
+            }
+            path = root / preview.SPEED_CONSTRAINTS_JSON
+            payload = {
+                "schema_version": 1,
+                "coordinate_system": {"name": "bayer_channel_pixels", "bayer_bin": 2},
+                "circles": [circle],
+            }
+            path.write_text(json.dumps(payload))
+            loaded = preview.load_manual_speed_constraints(root, [frame])
+            logo = loaded.translated(10, 50).circles[0]
+            self.assertEqual(logo.center_x, 17)
+            self.assertAlmostEqual(logo.log_speed_sigma, np.hypot(0.8 / 30, 0.4 / 50))
+            for invalid in (0, -1, "bad", True, float("inf")):
+                circle["dimension_sigma_pixels"] = invalid
+                path.write_text(json.dumps(payload))
+                with self.assertRaisesRegex(ValueError, "dimension_sigma_pixels"):
+                    preview.load_manual_speed_constraints(root, [frame])
+
     def test_slow_motion_stride_and_signed_raw_coordinate_recovery(self):
         class Plane:
             def __init__(self, pixels):
@@ -649,6 +675,34 @@ class PreviewSpeedConstraintsTest(unittest.TestCase):
 
         self.assertEqual(width, 10)
         self.assertEqual(ranges, [(0, 8), (5, 15), (12, 22), (22, 28)])
+
+    def test_padded_pairs_align_joins_in_both_sampling_directions(self):
+        edges = [3, 15, 25, 35, 45, 55, 67]
+        cars = tuple(
+            preview.EqualWidthSegment(str(i), a, b)
+            for i, (a, b) in enumerate(zip(edges, edges[1:]))
+        )
+        groups = (
+            preview.EqualWidthGroup("middle", "", cars[1:-1]),
+            preview.EqualWidthGroup("cabs", "", (cars[0], cars[-1])),
+        )
+        positions = np.arange(71)
+        constraints = preview.ManualSpeedConstraints(Path("."), (), groups, (0, 25, 45, 69))
+        # The shorter outer margin gets one pixel from the edge padder.
+        self.assertEqual(
+            preview.paired_car_output_ranges(positions, constraints),
+            ([(0, 30), (20, 50), (40, 69)], 30),
+        )
+        self.assertEqual(
+            preview.paired_car_output_ranges(positions[::-1], constraints),
+            ([(1, 30), (20, 50), (40, 70)], 30),
+        )
+        # Only the cuts are distinguishable on a much coarser sampling grid.
+        self.assertIsNone(preview.paired_car_output_ranges(positions[::20], constraints))
+        # An offset cut or a missing car preserves the ordinary padding mode.
+        for widths, cuts in ((groups, (0, 26, 45, 69)), (groups[:1], (0, 25, 45, 69))):
+            other = preview.ManualSpeedConstraints(Path("."), (), widths, cuts)
+            self.assertIsNone(preview.paired_car_output_ranges(positions, other))
 
     def test_outer_padding_draws_columns_from_the_requested_edge(self):
         data = np.broadcast_to(

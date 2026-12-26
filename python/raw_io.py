@@ -19,6 +19,16 @@ def annotation_column_stride(entry: dict) -> int:
     return stride
 
 
+def circle_dimension_sigma(entry: dict) -> float | None:
+    """Optional diameter uncertainty for a measured ellipse, in display pixels."""
+    if "dimension_sigma_pixels" not in entry:
+        return None
+    value = entry["dimension_sigma_pixels"]
+    if type(value) not in (float, int) or not np.isfinite(value) or value <= 0:
+        raise ValueError("circle dimension_sigma_pixels must be positive and finite")
+    return float(value)
+
+
 def load_raw_frame(
     path: Path,
     *,
