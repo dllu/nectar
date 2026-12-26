@@ -31,19 +31,23 @@ import numpy as np
 from PIL import ExifTags, Image, TiffImagePlugin
 from scipy.optimize import least_squares, minimize, minimize_scalar
 from scipy.interpolate import CubicSpline
-from scipy.ndimage import gaussian_filter1d
+from scipy.ndimage import gaussian_filter1d, uniform_filter1d
 from tqdm import tqdm
 import itertools
 import tifffile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+import row_calibration
 from image_processing import (
     CAMERA_D65_NEUTRAL,
     COLOR_CORRECTION,
     GREEN_DETAIL_RADIUS,
     NeutralReference,
+    compensate_shadow_chroma,
+    estimate_subject_neutral,
     fuse_aligned_greens,
     green_signal_mean,
+    shadow_phase_profile,
     apply_color_transform,
 )
 from raw_io import RawFrameStore, annotation_column_stride, load_raw_frame
@@ -433,6 +437,7 @@ def write_linear_dng(
     captured_at: datetime | None = None,
     exposure_time: tuple[int, int] | None = None,
 ) -> None:
+    """Store reconstructed camera counts. White balance only sets AsShotNeutral."""
     if tifffile is None:
         raise RuntimeError(
             "tifffile is required for DNG export. Install it via `uv pip install tifffile`."
@@ -2045,6 +2050,7 @@ def measure_speed_at_adaptive_stride(
                     jitter_models.black_levels,
                     jitter_models.white_levels,
                     jitter_models.confidence[::stride],
+                    paired_readout=jitter_models.paired_readout,
                 )
         bounds = None
         span = g1.width
@@ -2958,6 +2964,28 @@ def sharpen(rgb: np.ndarray, *, in_place: bool = False) -> np.ndarray:
     return rgb
 
 
+LOW_LIGHT_WINDOW = (21, 7)
+
+
+def denoise_low_light(camera: np.ndarray) -> np.ndarray:
+    """Average local Wiener estimates in linear camera counts for display."""
+    # One Bayer column spans about six output pixels in the dim Dec 19
+    # capture. A wider horizontal window sees independent noise samples.
+    def mean(a):
+        return cv2.blur(a, LOW_LIGHT_WINDOW)
+
+    pixels = np.asarray(camera, dtype=np.float32)
+    local = mean(pixels)
+    variance = mean(pixels * pixels) - local * local
+    # Approximate shot and read noise from same-row differences in flat
+    # areas at analog gain 20. Fusion lowers the green channel's noise.
+    noise = local * np.float32([6, 3, 5]) + np.float32([70**2, 69**2, 62**2])
+    weight = np.minimum(noise / np.maximum(variance, 1), 0.88)
+    # Each overlapping window contributes a weighted move toward its own
+    # mean. Keep some texture even when the estimated noise dominates.
+    return pixels + mean(weight * local) - pixels * mean(weight)
+
+
 def patch_denoise(
     data: np.ndarray,
     neighbour_size: int = 64,
@@ -3223,6 +3251,31 @@ def binned_camera_rgb(raw):
     return np.stack((red, green, blue), axis=-1)
 
 
+def estimate_shadow_calibration(bin_paths, white_balance, *, read_frame=load_raw_frame):
+    """Measure readout imbalance and subject color in native sensor order."""
+    samples = []
+    for index in np.linspace(0, len(bin_paths) - 1, min(32, len(bin_paths)), dtype=int):
+        path = bin_paths[index]
+        columns = min(64, path.stat().st_size // (4096 * 2))
+        columns -= columns % 2
+        if not columns:
+            continue
+        raw = read_frame(path, rows=4096, columns=columns)
+        samples.append([
+            channel.reshape(256, 8, -1).mean(axis=1, dtype=np.float32)
+            for channel in raw_channels(raw)
+        ])
+    if not samples:
+        return None, white_balance
+    red, odd, even, blue = np.concatenate(samples, axis=2)
+    profile = shadow_phase_profile(odd, even, blue, white_balance[1] / white_balance[2])
+    if profile is not None:
+        neutral = estimate_subject_neutral(red, odd, even, blue)
+        if neutral is not None:
+            white_balance = white_balance[1] / neutral
+    return profile, white_balance
+
+
 def estimate_white_balance(
     bin_paths,
     max_sample_columns: int = WHITE_BALANCE_SAMPLE_COLUMNS,
@@ -3399,6 +3452,7 @@ class ColumnJitterModel:
         confidence: np.ndarray,
         fine_band_corrections: np.ndarray | None = None,
         scene_protection: np.ndarray | None = None,
+        paired_readout: bool = False,
     ):
         corrections = np.asarray(band_corrections)
         if corrections.ndim != 3 or corrections.shape[0] != 4:
@@ -3412,6 +3466,7 @@ class ColumnJitterModel:
         self.confidence = np.asarray(confidence, dtype=np.float32)
         self.num_bands = corrections.shape[1]
         self.width = corrections.shape[2]
+        self.paired_readout = paired_readout
         if fine_band_corrections is None:
             self.fine_band_corrections = None
         else:
@@ -3551,12 +3606,17 @@ class ColumnJitterModel:
         ):
             raise IndexError("jitter model sample is outside the modeled image")
 
-        correction = self._interpolate_component(
-            self.band_corrections,
-            channel,
-            column_grid,
-            rows,
-        )
+        if self.paired_readout:
+            # A measured readout offset is additive even on a dark train.
+            # It is independent of the local scene and needs no interpolation.
+            correction = self.band_corrections[channel, 0, column_grid].astype(np.float32)
+        else:
+            correction = self._interpolate_component(
+                self.band_corrections,
+                channel,
+                column_grid,
+                rows,
+            )
         if self.fine_band_corrections is not None:
             # The residual component has a scene-edge support mask distinct
             # from the recurrent model. Interpolate and owner-gate it
@@ -3572,7 +3632,7 @@ class ColumnJitterModel:
         black = float(self.black_levels[channel])
         white = float(self.white_levels[channel])
         span = max(white - black, 1.0)
-        if protect_scene:
+        if protect_scene and not self.paired_readout:
             signal = np.maximum(values - black, 0.0)
             # The model is estimated in full-scale additive units, but that
             # makes the same legal correction disproportionately large near
@@ -3606,7 +3666,10 @@ class ColumnJitterModel:
         )
         highlight_weight = np.clip((white - values) / highlight_margin, 0.0, 1.0)
         clip_weight = np.minimum(shadow_weight, highlight_weight)
-        return values + correction * clip_weight
+        corrected = values + correction * clip_weight
+        if self.paired_readout:
+            np.maximum(corrected, black, out=corrected)
+        return corrected
 
     def apply_window(
         self,
@@ -4045,6 +4108,92 @@ def _feather_jitter_scene_protection(
     return output
 
 
+def _paired_readout_model(views, black, white, structure_bands):
+    """Measure the two additive line offsets directly on stationary background.
+
+    Red and G1 share a physical readout, as do G2 and blue. Their errors can
+    be almost independent between pairs. Fitting modes supported by all four
+    channels then misses stripes, particularly where a lot of blue is clipped.
+    Require independent estimates from both colors of each pair to agree in
+    every block. Otherwise use the general band model for the entire capture.
+    """
+    height, width = views[0].shape
+    if height < 128 or height % 8 or width < 512:
+        return None
+    # Eight-row means average out pixel noise. Select reference bands over
+    # long intervals so the train cannot enter the estimate column by column.
+    bands = height // 8
+    radius = 64
+    corrections = np.empty((4, 1, width), np.float16)
+    confidence = np.empty(width, np.float32)
+    edges = np.linspace(0, width, max(1, width // 2048) + 1, dtype=int)
+    for start, stop in zip(edges, edges[1:]):
+        left = max(0, start - radius)
+        right = min(width, stop + radius)
+        core = slice(start - left, stop - left)
+        estimates = []
+        support = 1.0
+        for c, view in enumerate(views):
+            raw = view[:, left:right]
+            means = raw.reshape(bands, 8, -1).mean(axis=1, dtype=np.float32)
+            level = means.mean(axis=1)
+            # In 16-bit camera counts, allow read noise but exclude clipped
+            # bands, moving detail, and steep edges displaced by camera pitch.
+            stable = (
+                (level > black[c] + 550)
+                & (level < white[c] - 2000)
+                & (means.std(axis=1) < 450)
+            )
+            if structure_bands is not None:
+                mask, scale = structure_bands
+                rows = np.arange(bands) * mask.shape[0] // bands
+                local = mask[:, left // scale : (right + scale - 1) // scale]
+                if not local.shape[1]:
+                    return None
+                stable &= local.mean(axis=1)[rows] < 0.1
+            support = min(support, stable.mean())
+            if support < 0.125:
+                return None
+            reference = means[stable]
+            residual = reference - uniform_filter1d(reference, 2 * radius + 1, axis=1)
+            # Winsorize around the line median to bound the influence of
+            # occasional motion among otherwise stationary reference rows.
+            center = bn.median(residual, axis=0)
+            trimmed = center + np.clip(residual - center, -170, 170)
+            # Agreement within a color pair alone is insufficient: both
+            # colors can also share noise confined to a small group of rows.
+            halves = [trimmed[k::2, core].mean(axis=0) for k in (0, 1)]
+            if np.std(halves[0] - halves[1]) > 0.65 * np.std(center[core]):
+                return None
+            offset = trimmed.mean(axis=0)
+            estimates.append(offset[core])
+
+        signals = np.array(estimates)
+        rms = signals.std(axis=1)
+        if np.min(rms) < 20 or np.max(rms) > 1.5 * np.min(rms):
+            return None
+        correlation = np.corrcoef(signals)
+        if min(correlation[0, 1], correlation[2, 3]) < 0.90:
+            return None
+        # Real vertical structure can be shared with a time shift between
+        # the two greens. Reject it even if zero-lag agreement is weak.
+        normalized = (signals - signals.mean(axis=1, keepdims=True)) / rms[:, None]
+        green_match = np.correlate(normalized[1], normalized[2], mode="full")
+        if np.max(np.abs(green_match)) > 0.80 * (stop - start):
+            return None
+        # Require a recurrent signal. An isolated flash is ambiguous.
+        if np.any(np.mean(normalized ** 4, axis=1) > 10):
+            return None
+        for c in (0, 2):
+            offset = (signals[c] + signals[c + 1]) * 0.5
+            limit = 5 * max(rms[c], rms[c + 1])
+            corrections[c:c + 2, 0, start:stop] = -np.clip(offset, -limit, limit)
+        confidence[start:stop] = support
+    return ColumnJitterModel(
+        corrections, height, black, white, confidence, paired_readout=True
+    )
+
+
 def refine_column_exposure_jitter_correction(
     recurrent_model: ColumnJitterModel,
     red_view,
@@ -4091,7 +4240,9 @@ def refine_column_exposure_jitter_correction(
         raise ValueError("green_displacements must contain one value per image column")
     if not np.all(np.isfinite(green_displacements)):
         raise ValueError("green_displacements must all be finite")
-    if image_width < 4:
+    # A local residual would reintroduce scene-dependent stripes into a
+    # directly measured, spatially uniform readout correction.
+    if image_width < 4 or recurrent_model.paired_readout:
         return recurrent_model
 
     band_corrections = recurrent_model.band_corrections
@@ -4384,6 +4535,11 @@ def column_exposure_jitter_correction(
     """
     Estimate absolute, channel/row-specific exposure corrections.
 
+    First try to measure a separate line offset for each Bayer column
+    from stationary background. If there is sufficient evidence for this
+    simpler model throughout the capture, it supplies the full correction.
+    Otherwise fit the band-dependent model described below.
+
     A centered temporal median supplies the local unstriped target. Unlike the
     former adjacent-column composition, this has no cumulative state: monotonic
     scene gradients are fixed points and cannot turn into correction drift.
@@ -4466,6 +4622,15 @@ def column_exposure_jitter_correction(
             num_bands=num_bands,
             scale=structure_mask_scale,
         )
+
+    paired = _paired_readout_model(
+        channel_views, black_levels, white_levels,
+        None if structure_bands is None else (structure_bands, structure_mask_scale),
+    )
+    if paired is not None:
+        if show_progress:
+            print("column exposure jitter: measured paired readout offsets")
+        return paired
 
     band_corrections = np.empty(
         (4, num_bands, image_width),
@@ -4960,9 +5125,21 @@ class _SamplingBlocks:
 
     TILE_WIDTH = 256
 
-    def __init__(self, width, sources, models, *, protect_scene, pitch_offsets=None):
+    def __init__(
+        self,
+        width,
+        sources,
+        models,
+        *,
+        protect_scene,
+        pitch_offsets=None,
+        jitter_x0=0,
+        row_bias=None,
+    ):
         self.sources = sources  # (Bayer channel index, row phase, view)
         self.models = models
+        self.jitter_x0 = jitter_x0
+        self.row_bias = row_bias
         self.protect_scene = protect_scene
         self.pitch_offsets = pitch_offsets
         self.width = width
@@ -4986,10 +5163,15 @@ class _SamplingBlocks:
                 pixels = apply_column_models(
                     view[:, columns],
                     self.models,
-                    x,
+                    x - self.jitter_x0,
                     channel,
                     protect_scene=self.protect_scene,
                 )
+                if self.row_bias is not None:
+                    # Correct fixed rows before pitch moves them off the native grid.
+                    if self.models is None:
+                        pixels = np.array(pixels, dtype=np.float32, copy=True)
+                    row_calibration.correct_rows(pixels, self.row_bias[channel])
                 if self.pitch_offsets is not None:
                     pixels = reconstruct_pitch_rows(
                         pixels, self.pitch_offsets[columns], phase
@@ -5016,7 +5198,9 @@ def sample_motion_corrected_chunks(
     skew: float = 0.0,
     max_pix: int = 16384,
     jitter_models=None,
+    jitter_x0: int = 0,
     jitter_protect_scene: bool = True,
+    row_bias=None,
     fuse_green: bool = False,
     pitch_offsets=None,
     step_scales=None,
@@ -5085,6 +5269,8 @@ def sample_motion_corrected_chunks(
         jitter_models,
         protect_scene=jitter_protect_scene,
         pitch_offsets=pitch_offsets,
+        jitter_x0=jitter_x0,
+        row_bias=row_bias,
     )
 
     # A whole sensor-row shift swaps the native and interpolated greens.
@@ -5201,6 +5387,9 @@ def pad_with_capture_background(
     prepend: bool,
     skew: float,
     pitch_offsets=None,
+    jitter_models=None,
+    jitter_x0: int = 0,
+    row_bias=None,
     show_progress: bool = True,
 ) -> np.ndarray:
     """Extend at native speed and fill any shortfall from the captured edge."""
@@ -5243,6 +5432,9 @@ def pad_with_capture_background(
                 skew=skew,
                 step_scales=steps[kept],
                 pitch_offsets=pitch_offsets,
+                jitter_models=jitter_models,
+                jitter_x0=jitter_x0,
+                row_bias=row_bias,
                 chunk_ranges=[(first, len(positions))],
                 fuse_green=True,
                 show_progress=show_progress,
@@ -5595,19 +5787,37 @@ def render_preview_bgr(
     p98: float,
     *,
     flip_output_180: bool,
+    neutral_reference: NeutralReference | None = None,
+    shadow_profile: np.ndarray | None = None,
+    low_light: bool = False,
 ) -> np.ndarray:
     height = raw_sampled.shape[0]
     bgr = np.empty(raw_sampled.shape, dtype=np.uint8)
-    # Include the radius of sharpen's widest Gaussian (sigma=2, float32).
-    # This bounds working memory for the four-row print's 38k-wide rows.
+    # Include the radius of sharpen's widest Gaussian (sigma=2, float32)
+    # and both passes of the optional noise filter at each strip boundary.
+    halo = 8 + (LOW_LIGHT_WINDOW[1] - 1 if low_light else 0)
     for start in range(0, height, 64):
         stop = min(height, start + 64)
-        top, bottom = max(0, start - 8), min(height, stop + 8)
-        rgb = apply_color_transform(raw_sampled[top:bottom], white_balance)
+        top, bottom = max(0, start - halo), min(height, stop + halo)
+        camera_strip = raw_sampled[top:bottom]
+        if low_light:
+            camera_strip = denoise_low_light(camera_strip)
+        elif neutral_reference is not None or shadow_profile is not None:
+            camera_strip = camera_strip.astype(np.float32, copy=True)
+        if neutral_reference is not None:
+            neutral_reference.correct(camera_strip)
+        elif shadow_profile is not None:
+            compensate_shadow_chroma(camera_strip, white_balance, shadow_profile[top:bottom])
+        rgb = apply_color_transform(camera_strip, white_balance)
         sharpen(rgb, in_place=True)
         rgb = rgb[start - top:stop - top]
         rgb -= p2
         rgb /= max(p98 - p2, 1.0)
+        if low_light:
+            # Leave midtones alone and retain reflections above the normal
+            # 98th-percentile white point with a smooth highlight roll-off.
+            bright = rgb > 0.75
+            rgb[bright] = 1 - 0.25 * np.exp(-4 * (rgb[bright] - 0.75))
         np.clip(rgb, 0, 1, out=rgb)
         encoded = np.where(
             rgb <= 0.0031308, 12.92 * rgb, 1.055 * rgb ** (1 / 2.4) - 0.055
@@ -5627,11 +5837,30 @@ def render_output_chunk(
     capture_dir: Path,
     jpeg_exif: np.ndarray,
     flip_output_180: bool,
+    neutral_reference: NeutralReference | None = None,
+    shadow_profile: np.ndarray | None = None,
+    recovery_balance: np.ndarray | None = None,
+    low_light: bool = False,
 ) -> np.ndarray:
     """Write one full-resolution chunk and return its compact stack preview."""
-    # Share exactly the native camera counts and orientation of the DNG with
-    # the JPEG. This also allows display-only iterations from a finished DNG.
-    camera = camera_rgb_u16(raw_sampled[:, ::-1] if flip_output_180 else raw_sampled[::-1])
+    # Recover on the native vertical grid, before either file format or any
+    # display processing. A strip copy keeps the source and working set small.
+    oriented = raw_sampled[:, ::-1] if flip_output_180 else raw_sampled[::-1]
+    if shadow_profile is None or neutral_reference is not None:
+        camera = camera_rgb_u16(oriented)
+    else:
+        camera = np.empty(oriented.shape, dtype=np.uint16)
+        profile = shadow_profile if flip_output_180 else shadow_profile[::-1]
+        # The subject neutral estimates missing channel ratios only. Keep
+        # AsShotNeutral stable for existing raw developer adjustments.
+        if recovery_balance is None:
+            recovery_balance = white_balance
+        for start in range(0, len(camera), 32):
+            rows = slice(start, start + 32)
+            strip = np.array(oriented[rows], dtype=np.float32, order="C", copy=True)
+            np.clip(strip, 0, 65535, out=strip)
+            compensate_shadow_chroma(strip, recovery_balance, profile[rows])
+            np.clip(strip, 0, 65535, out=camera[rows], casting="unsafe")
     dng_path, _ = write_hashed_linear_dng(
         output_dir,
         name_prefix,
@@ -5639,7 +5868,11 @@ def render_output_chunk(
         white_balance,
         capture_dir=capture_dir,
     )
-    bgr = render_preview_bgr(camera[::-1], white_balance, p2, p98, flip_output_180=False)
+    bgr = render_preview_bgr(
+        camera[::-1], white_balance, p2, p98,
+        flip_output_180=False, neutral_reference=neutral_reference,
+        low_light=low_light,
+    )
     write_jpeg(dng_path.with_suffix(".jpg"), bgr, jpeg_exif)
     return bin2to1_rgb_u8(bgr)
 
@@ -5674,6 +5907,9 @@ def process_preview(
     justify: bool = False,
     justify_padding: str = "random",
     vibration_compensation: bool = True,
+    calibrate_rows: bool = True,
+    auto_shadow: bool = True,
+    low_light: bool = False,
     vibration_rows: int = DEFAULT_GROUND_ROWS,
     flip_output_180: bool | None = FLIP_OUTPUT_180,
     skew_hough_extents: tuple[float, float] = DEFAULT_SKEW_HOUGH_EXTENTS,
@@ -5766,8 +6002,13 @@ def process_preview(
     scan_width = capture_width if selected is None else int(frame_widths[selected].sum())
     bytes_per_bayer_column = 2 * 4096 * np.dtype(np.uint16).itemsize
     store = RawFrameStore(raw_cache_bytes, scan_width * bytes_per_bayer_column)
+    row_samples = []
     for path in progress(scan_bins, desc="scanning raw frames", show=show_progress):
         raw = load_raw_frame(path, rows=4096)
+        if calibrate_rows:
+            sample = row_calibration.sample_rows(raw_channels(raw))
+            if sample is not None:
+                row_samples.append(sample)
         peak, down_peak, black, white = _scan_frame_levels(
             raw, downsample_steps, ENABLE_COLUMN_JITTER_CORRECTION
         )
@@ -5778,6 +6019,15 @@ def process_preview(
             np.minimum(jitter_black_levels, black, out=jitter_black_levels)
             np.maximum(jitter_white_levels, white, out=jitter_white_levels)
         del raw
+    row_bias = None
+    if row_samples:
+        row_bias = row_calibration.estimate_bias(np.concatenate(row_samples, axis=2))
+        row_samples.clear()
+        if show_progress:
+            if row_bias is None:
+                print("row calibration: no matching sensor pattern")
+            else:
+                print(f"row calibration: peak offset {np.abs(row_bias).max():.0f} counts")
     if show_progress:
         print(
             f"raw cache holds {len(store.frames)}/{len(scan_bins)} frames "
@@ -5823,10 +6073,19 @@ def process_preview(
         store.retain(selected_bins)
 
     neutral_reference = capture_neutral_reference(g)
+    shadow_profile = None
+    recovery_balance = None
     if neutral_reference is None:
         white_balance = estimate_white_balance(
             selected_bins, show_progress=show_progress, read_frame=store.read
         )
+        if auto_shadow:
+            shadow_profile, recovery_balance = estimate_shadow_calibration(
+                selected_bins, white_balance, read_frame=store.read
+            )
+            if show_progress and shadow_profile is not None:
+                print(f"linear shadow recovery: peak green phase gap {shadow_profile.max():.0f}")
+                print("shadow neutral", recovery_balance[1] / recovery_balance)
     else:
         white_balance = 1.0 / neutral_reference.neutral
     if show_progress:
@@ -6191,6 +6450,11 @@ def process_preview(
                     prepend=prepend,
                     skew=skew,
                     pitch_offsets=background_pitch_offsets,
+                    # Background channels use global capture columns. The
+                    # jitter model starts at the padded processing ROI.
+                    jitter_models=jitter_models,
+                    jitter_x0=processing_x_start,
+                    row_bias=row_bias,
                     show_progress=show_progress,
                 )
 
@@ -6217,6 +6481,7 @@ def process_preview(
                     skew=skew,
                     max_pix=chunk_size,
                     jitter_models=jitter_models,
+                    row_bias=row_bias,
                     pitch_offsets=pitch_offsets,
                     step_scales=step_scales,
                     chunk_ranges=chunk_ranges,
@@ -6231,8 +6496,6 @@ def process_preview(
                         else chunk_i
                     )
                     name_prefix = f"{capture_timestamp}_NECTA{output_chunk_i:04d}"
-                    if neutral_reference is not None:
-                        neutral_reference.correct(raw_sampled)
                     binned = render_output_chunk(
                         raw_sampled,
                         output_dir=staging_dir,
@@ -6243,6 +6506,10 @@ def process_preview(
                         capture_dir=g,
                         jpeg_exif=jpeg_exif,
                         flip_output_180=flip_output_180,
+                        neutral_reference=neutral_reference,
+                        shadow_profile=shadow_profile,
+                        recovery_balance=recovery_balance,
+                        low_light=low_light,
                     )
                     del raw_sampled
                     stack_row = output_chunk_count - 1 - chunk_i if newest_first else chunk_i
@@ -6288,6 +6555,23 @@ def _parse_args(argv=None):
         action=argparse.BooleanOptionalAction,
         default=ENABLE_COLUMN_JITTER_CORRECTION,
         help="enable the clipping-aware vertical-stripe correction",
+    )
+    parser.add_argument(
+        "--row-calibration",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="correct recognized horizontal sensor bands in DNGs and JPEGs",
+    )
+    parser.add_argument(
+        "--low-light",
+        action="store_true",
+        help="reduce grain and soften highlight clipping in JPEGs (tuned for analog gain 20)",
+    )
+    parser.add_argument(
+        "--auto-shadow",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="recover lost shadow channels in linear DNGs and JPEGs from the green readout gap",
     )
     parser.add_argument(
         "--vibration-compensation",
@@ -6437,6 +6721,12 @@ def main(argv=None):
             print("skipping directory", candidate)
 
     process_kwargs = {"output_dir": output_dir}
+    if not args.row_calibration:
+        process_kwargs["calibrate_rows"] = False
+    if args.low_light:
+        process_kwargs["low_light"] = True
+    if not args.auto_shadow:
+        process_kwargs["auto_shadow"] = False
     if not args.vibration_compensation:
         process_kwargs["vibration_compensation"] = False
     if args.vibration_rows != DEFAULT_GROUND_ROWS:

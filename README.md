@@ -119,11 +119,17 @@ render needs to be preserved.
 
 ## Color and linear DNGs
 
-The DNG stores three reconstructed 16-bit camera channels. White balance is
-editable through `AsShotNeutral`. The D65 color matrix includes the sensor's
+The linear DNG stores the three reconstructed 16-bit camera channels after
+demosaicing, motion correction and automatic shadow recovery. The original sensor mosaic is in the
+`.bin` frames. The exporter records the estimated or reference white balance
+in `AsShotNeutral` as an editable starting point for raw developers. Changing
+it in a raw developer leaves the stored samples intact. The exporter does
+not apply white balance, a tone curve or display sharpening to the DNG.
+The D65 color matrix includes the sensor's
 unequal daylight response, while the forward matrix takes white-balanced
-camera RGB to D50 XYZ. The JPEG uses the DNG's 16-bit samples and camera
-profile, followed by display exposure, sharpening and sRGB encoding. The
+camera RGB to D50 XYZ. To make the JPEG, the exporter takes the DNG's 16-bit
+samples, applies any explicit color reference, white balance, and
+camera profile, then sharpens, scales the exposure, and encodes sRGB. The
 individual JPEGs and stack retain full-resolution chroma (4:4:4, quality 99).
 To derive the nominal profile,
 we combined the published sensor quantum efficiency and solid RGB filter
@@ -141,7 +147,38 @@ separately at each sensor height. Native-row detail that varies within that
 window contributes additional contrast, weighted by the camera pitch at the
 exposures that supplied it.
 
-If spot-balancing a white surface leaves a darker neutral surface tinted, place
+### Shadow recovery
+
+When the two green phases disagree systematically and blue is weak in the
+same shadows, the exporter estimates the readout difference at each sensor
+height. Blue shares the weaker readout. The measured difference and the
+signal-weighted green value estimate how much blue may be missing. Near
+black, surviving channels supply brightness and texture. Bright, unclipped
+surfaces moving through the scan supply a neutral color ratio. If there are
+too few such surfaces, the estimate uses the capture's white balance.
+
+This reconstruction raises deficient channels in camera units and fades
+out above the affected shadows. Fully black pixels remain black. Where a
+channel clipped, its original color is uncertain. Saturated colors in deep
+shadow can become less vivid. The recovered values are stored once in the
+linear DNG and used for both JPEG sizes. Use `--no-auto-shadow` to disable
+automatic recovery in all three outputs. An explicit color reference takes
+precedence and retains its JPEG-only correction and DNG white balance metadata.
+
+For grainy captures, `--low-light` applies an adaptive noise filter before
+color correction and softens the transition to white above 75% of the linear
+display range. This affects the full-size and stacked JPEGs only. The noise
+estimate was tuned on the December 19 CR400AF-AZ at analog gain 20, where
+one Bayer column spans about six output pixels. The filter can soften faint
+detail at other gains or sampling rates, so it is off by default.
+
+```sh
+uv run python python/preview.py 2026-12-19-08-13-36 \
+  --justify --justify-padding original --low-light
+```
+
+An explicit neutral reference overrides automatic shadow compensation. If spot-balancing
+a white surface leaves a darker neutral surface tinted, place
 `color_reference.json` beside that capture's raw frames. Measure two unclipped
 neutral areas under the same illumination in **reconstructed camera counts**
 from an initial DNG. The following values are from dim and bright lower steam
@@ -155,15 +192,14 @@ in the November 22 Big Boy capture.
 }
 ```
 
-The difference between the patches sets white balance. Their relative offsets
-correct level-dependent color in both exports. Where a channel has clipped to
+The difference between the patches sets the suggested white balance. Their
+relative offsets correct level-dependent color in the JPEGs. Where a channel has clipped to
 black, the correction is bounded by the signal in the other channels. Color
 in that interval is an estimate. The optional `shadow_chroma_threshold` tapers
 saturation where even the strongest white-balanced channel falls below the
 threshold. For this capture, 3,000 counts is about twice the largest fitted
 channel offset in green-equivalent units. Omitting the field preserves full
-shadow saturation. Captures without a reference use the automatic white balance
-and their original black point.
+shadow saturation in the reference correction.
 
 When the highlights already have a good white balance, a shadow reference can
 retain it. Use the initial DNG's `AsShotNeutral`, a measured dark neutral, and
@@ -189,6 +225,35 @@ uv run python python/preview.py "$capture" \
   --speed-constraints-file "$capture/four-row-print/speed_constraints.json" \
   --justify --justify-padding original --output-dir "$capture/four-row-print-color"
 ```
+
+## Vertical stripes
+
+The two Bayer columns can have independent additive readout errors. The
+preview measures each offset on stationary, unclipped background bands.
+It checks that red agrees with the first green, blue agrees with the second
+green, and separate groups of rows see the same fluctuations. A close
+match between the two greens at any lag can indicate moving scene detail.
+If these checks fail, the preview falls back to the band-based jitter model.
+
+The correction runs in sensor coordinates before motion estimation and
+reconstruction, so it affects the linear DNGs and both JPEG sizes. Pass
+`--no-jitter` to disable it. The original `.bin` frames are unchanged.
+
+## Horizontal sensor lines
+
+The Necta used here has a narrow band of alternating offsets at native
+sensor rows 2586–2633 (zero-based). Several offsets reverse sign at high
+gain. During the raw scan, `preview.py` checks the vertical differences in
+each Bayer plane against three measured patterns. It skips correction when
+none matches. Smooth patches in the capture refine the matched offsets.
+
+The renderer subtracts the offsets before pitch correction and demosaicing,
+including on the captured background used for padding. Where a negative
+offset clipped a sample to black, the renderer estimates it from the nearest
+usable rows of the same Bayer phase in that column. Fine detail lost to
+clipping cannot be recovered exactly. The correction affects linear DNGs and
+both JPEG sizes. Use `--no-row-calibration` to disable it independently of
+`--jitter` and `--low-light`.
 
 ## Camera vibration compensation
 

@@ -47,6 +47,35 @@ class ColumnJitterCorrectionTest(unittest.TestCase):
             0.0,
         )
 
+    def test_independent_readout_offsets_are_removed_even_in_dark_detail(self):
+        rng = np.random.default_rng(200)
+        width = 4096
+        offsets = rng.normal(0, 85, (2, width)).astype(np.float32)
+        clean = np.full((4, 256, width), 6000, np.float32)
+        # A shadowed vehicle with narrow vertical features in moving rows.
+        clean[:, 96:176] = 750
+        clean[:, 96:176, ::17] += 5000
+        noisy = clean + np.repeat(offsets, 2, axis=0)[:, None, :]
+        noisy[:, :16] = 0
+        noisy[:, -16:] = 65535
+        model = preview.column_exposure_jitter_correction(
+            *noisy, green_displacements=np.ones(width), show_progress=False,
+        )
+        self.assertTrue(model.paired_readout)
+        for channel, plane in enumerate(noisy):
+            corrected = model.apply_window(plane, channel, 0)
+            self.assertLess(np.std(corrected[96:176] - clean[channel, 96:176]), 12)
+            np.testing.assert_array_equal(corrected[:16], plane[:16])
+            np.testing.assert_array_equal(corrected[-16:], plane[-16:])
+
+    def test_shifted_scene_is_not_independent_readout_noise(self):
+        rng = np.random.default_rng(23)
+        detail = rng.normal(0, 85, self.WIDTH).astype(np.float32)
+        planes = np.full((4, self.HEIGHT, self.WIDTH), 8000, np.float32)
+        planes[:2] += detail
+        planes[2:] += np.roll(detail, 3)
+        self.assertFalse(self.estimate(planes).paired_readout)
+
     def test_channel_and_row_dependent_stripes_are_reduced(self):
         clean = self.make_clean_channels()
         rng = np.random.default_rng(4)

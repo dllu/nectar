@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.ndimage import median_filter
+from scipy.ndimage import gaussian_filter1d, median_filter
 
 
 # Alkeria NECTA User Guide v2.4, figs. 3.2–3.3. Integrate QE × Bayer
@@ -86,7 +86,7 @@ class NeutralReference:
         return cls(neutral.astype(np.float32), lift.astype(np.float32), threshold, shadow_range)
 
     def correct(self, rgb: np.ndarray) -> None:
-        """Correct in camera coordinates, before either export or white balance."""
+        """Adjust a floating-point preview in camera coordinates before white balance."""
         for start in range(0, len(rgb), 32):
             block = rgb[start : start + 32]
             level = np.maximum(np.max(block / self.neutral, axis=-1), 0)
@@ -113,6 +113,111 @@ class NeutralReference:
         if self.shadow_range is None:
             # A full-range offset also needs headroom at saturation.
             rgb *= np.float32(65535 / (65535 + self.lift.max()))
+
+
+def shadow_phase_profile(
+    odd: np.ndarray, even: np.ndarray, blue: np.ndarray, blue_neutral: float
+) -> np.ndarray | None:
+    """Estimate the black-level mismatch from sparse, binned sensor columns.
+
+    The green measurements see the same scene, but the even tap shares the
+    blue readout. A large positive difference can leave blue clipped while
+    the signal-weighted green still has detail. Require both an imbalance
+    and a blue deficit in the shadows before changing the camera samples.
+    """
+    valid = (np.minimum(odd, even) > 256) & (np.maximum(odd, even) < 52000)
+    delta = np.subtract(odd, even, dtype=np.float32)
+    differences = np.where(valid, delta, np.nan).reshape(32, -1)
+    supported = np.flatnonzero(np.isfinite(differences).sum(axis=1) >= 32)
+    if len(supported) < 4:
+        return None
+    gap = np.nanmedian(differences[supported], axis=1)
+    if np.percentile(gap, 90) < 600:
+        return None
+    # Fill missing bands (both taps may clip) and smooth across sensor rows.
+    bands = np.arange(32)
+    profile = gaussian_filter1d(np.interp(bands, supported, gap), 1.5)
+    # A few colored objects can have very little blue. Require a systematic
+    # deficit among the dark samples at the affected sensor heights.
+    green, _ = green_signal_mean(odd, even)
+    affected = np.repeat(profile >= 600, len(green) // len(profile))
+    shadows = (green > 500) & (green < 4000) & affected[:, None]
+    if shadows.mean() < 0.01:
+        return None
+    if np.median(blue[shadows] / green[shadows]) > 0.75 * blue_neutral:
+        return None
+    rows = (np.arange(4096) + 0.5) / 128 - 0.5
+    return np.maximum(np.interp(rows, bands, profile), 0).astype(np.float32)
+
+
+def estimate_subject_neutral(red, odd, even, blue):
+    """Estimate R/G and B/G in diffuse highlights on the moving subject."""
+    green, _ = green_signal_mean(odd, even)
+    # Stationary sky can easily be brighter than the train. Look for bright
+    # excursions *at the same sensor height* and exclude clipped surfaces,
+    # vivid paint and regions too dark to estimate reliable channel ratios.
+    baseline = np.percentile(green, 20, axis=1, keepdims=True)
+    valid = (
+        (green > 1.25 * baseline)
+        & (np.minimum.reduce((red, odd, even, blue)) > 1800)
+        & (np.maximum.reduce((red, odd, even, blue)) < 55000)
+        & (red > 0.78 * green) & (red < 1.35 * green)
+        & (blue > 0.48 * green) & (blue < 1.05 * green)
+    )
+    if valid.sum() < 256 or np.count_nonzero(valid.any(axis=1)) < 8:
+        return None
+    valid &= green >= np.percentile(green[valid], 60)
+    return np.array(
+        [np.median(red[valid] / green[valid]), 1, np.median(blue[valid] / green[valid])],
+        dtype=np.float32,
+    )
+
+
+def compensate_shadow_chroma(
+    rgb: np.ndarray, white_balance: np.ndarray, profile: np.ndarray
+) -> None:
+    """Recover censored samples in a floating-point strip of linear camera RGB.
+
+    Estimate deficits in green-equivalent counts, then add them in camera
+    units. The strongest measurement supplies texture even if only one color
+    survives. Neither white balance nor a display curve is baked into RGB.
+    """
+    def smoothstep(t):
+        np.clip(t, 0, 1, out=t)
+        return t * t * (3 - 2 * t)
+
+    red_gain = white_balance[0] / white_balance[1]
+    blue_gain = white_balance[2] / white_balance[1]
+    red = rgb[..., 0] * red_gain
+    green = rgb[..., 1]
+    blue = rgb[..., 2] * blue_gain
+    gap = profile[:, None]
+    signal = np.maximum(np.maximum(red, green), blue)
+    ratio = signal / np.maximum(gap, 1)
+    # Only borrow from red or blue near the readout floor. As soon as the
+    # color is credible, keep it independent of the other two channels.
+    weak = (1 - smoothstep((ratio - 0.8) / 1.35)) * np.minimum(gap / 128, 1)
+    donor = green + (signal - green) * weak
+    rgb[..., 0] += np.maximum(donor - red, 0) * weak / red_gain
+    green[:] = donor
+
+    # Blue shares the weaker readout. For green taps a >= b with gap d,
+    # fused G=(a²+b²)/(a+b), so G-b=d/2*(1+d/(a+b)). Invert that mean
+    # where both taps survive. At/below the knee, b may be zero. Bound
+    # the lift by the donor and taper it away above the affected shadows.
+    total = donor + np.sqrt(np.maximum(donor * donor - gap * gap, 0))
+    loss = 0.5 * gap * (1 + np.minimum(gap / np.maximum(total, 1), 1))
+    # The blue photosites can still be at black after the second green
+    # returns. Trust the surviving pair more when its ratio agrees with
+    # the measured illuminant. Don't extend this to bright or colorful paint.
+    support = 1 - smoothstep(np.abs(red - donor) / np.maximum(0.3 * donor, 1))
+    support *= 1 - smoothstep(blue / np.maximum(gap, 1))
+    support *= 1 - smoothstep((ratio - 1.3) / 0.9)
+    support *= np.minimum(gap / 128, 1)
+    loss += support * np.maximum(donor - blue - loss, 0)
+    lift = np.clip(donor - blue, 0, loss)
+    lift *= 1 - smoothstep((ratio - 1.4) / 4.5)
+    rgb[..., 2] += lift / blue_gain
 
 
 GREEN_DETAIL_RADIUS = 2

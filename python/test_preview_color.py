@@ -2,6 +2,7 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import numpy as np
 import tifffile
@@ -11,6 +12,226 @@ from image_processing import CAMERA_D65_NEUTRAL, NeutralReference, fuse_aligned_
 
 
 class PreviewColorTest(unittest.TestCase):
+    def test_low_light_smooths_grain_but_preserves_a_narrow_edge(self):
+        rng = np.random.default_rng(19)
+        # The dewarped sensor noise is correlated across several columns.
+        raw = np.repeat(rng.normal(2100, 110, (135, 50, 3)), 6, axis=1)
+        raw[:, 145:149] += 8000
+        raw = raw.astype(np.uint16)
+        filtered = preview.denoise_low_light(raw)
+        self.assertLess(filtered[:, 30:120].std(), 45)
+        self.assertLess(abs(filtered[:, 30:120].mean() - 2100), 10)
+        self.assertGreater(filtered[:, 145:149].mean(), 10000)
+        self.assertLess(filtered[:, 144].mean(), 2200)
+
+    def test_low_light_has_no_strip_seams_or_input_changes(self):
+        rng = np.random.default_rng(27)
+        raw = rng.normal(1800, 115, (155, 80, 3)).astype(np.uint16)
+        raw[60:69, 30:50] = 8000
+        original = raw.copy()
+        # All values are below the highlight roll-off. Denoising the whole
+        # frame first gives an independent check on the strip overlap.
+        def render(a, low_light):
+            return preview.render_preview_bgr(
+                a, np.ones(3), 0, 20000, flip_output_180=False,
+                shadow_profile=np.full(len(a), 900, np.float32), low_light=low_light,
+            )
+
+        result = render(raw, True)
+        np.testing.assert_array_equal(raw, original)
+        expected = render(preview.denoise_low_light(raw), False)
+        np.testing.assert_allclose(result, expected, atol=1)
+
+    def test_low_light_preserves_dng_and_separates_bright_reflections(self):
+        levels = np.array([0, 4000, 10000, 13000, 16000], np.uint16)
+        raw = np.broadcast_to(np.repeat(levels, 64)[None, :, None], (32, 320, 3))
+        with TemporaryDirectory() as root:
+            directory = Path(root)
+            small = preview.render_output_chunk(
+                raw, output_dir=directory, name_prefix="dim", white_balance=np.ones(3),
+                p2=0, p98=10000, capture_dir=directory,
+                jpeg_exif=preview.build_jpeg_exif(None, None),
+                flip_output_180=False, low_light=True,
+            )
+            np.testing.assert_array_equal(tifffile.imread(next(directory.glob("*.dng"))), raw)
+            values = small[0, 16::32, 1]
+            self.assertEqual(values[0], 0)
+            self.assertTrue(np.all(values[:-1] < values[1:]))
+
+    def test_shadow_profile_requires_both_phase_gap_and_consistent_blue_loss(self):
+        odd = np.full((256, 32), 2500, np.uint16)
+        even = odd.copy()
+        even[128:] -= 1400
+        blue = np.full_like(odd, 1700)
+        blue[150:155] = 0
+        self.assertIsNone(preview.shadow_phase_profile(odd, even, blue, 0.7))
+        blue[128:] = 0
+        self.assertIsNone(preview.shadow_phase_profile(odd, odd, blue, 0.7))
+        self.assertIsNone(preview.shadow_phase_profile(even, odd, blue, 0.7))
+        profile = preview.shadow_phase_profile(odd, even, blue, 0.7)
+        self.assertEqual(profile.shape, (4096,))
+        self.assertLess(profile[0], 1)
+        self.assertAlmostEqual(profile[-1], 1400)
+
+    def test_shadow_compensation_preserves_highlights_black_and_balanced_rows(self):
+        wb = np.float32([0.8, 1, 1.5])
+        patch = np.float32([[1100, 1000, 0], [2000, 14000, 3500], [0, 0, 0]])
+        raw = np.stack([patch, patch])
+        corrected = raw.copy()
+        preview.compensate_shadow_chroma(corrected, wb, np.float32([0, 1600]))
+        np.testing.assert_array_equal(corrected[0], raw[0])
+        np.testing.assert_array_equal(corrected[1, 1:], raw[1, 1:])
+        self.assertLess(np.ptp(corrected[1, 0] * wb), 0.01)
+        self.assertGreater(corrected[1, 0, 1], 900)
+
+    def test_subject_neutral_ignores_stationary_sky_and_colored_paint(self):
+        # Bright stationary sky has a different color from the moving panel.
+        scene = np.zeros((4, 64, 64), np.float32)
+        scene[:, :32] = np.array([32000, 34000, 33000, 32000])[:, None, None]
+        self.assertIsNone(preview.estimate_subject_neutral(*scene))
+        scene[:, 32:, 32:] = np.array([18000, 20000, 20000, 16000])[:, None, None]
+        scene[:, 32:, 24:32] = np.array([49000, 28000, 28000, 3000])[:, None, None]
+        np.testing.assert_allclose(
+            preview.estimate_subject_neutral(*scene), [0.9, 1, 0.8]
+        )
+
+    def test_single_surviving_channel_recovers_texture_without_lifting_black(self):
+        neutral = np.float32([0.9, 1, 0.75])
+        levels = np.arange(0, 900, 20, dtype=np.float32)
+        original = levels[:, None] * neutral
+        for channel in range(3):
+            strip = np.zeros((1, len(levels), 3), np.float32)
+            strip[0, :, channel] = original[:, channel]
+            preview.compensate_shadow_chroma(strip, 1 / neutral, np.float32([1500]))
+            np.testing.assert_allclose(strip[0], original, atol=0.001)
+
+    def test_blue_loss_follows_the_signal_weighted_green_response(self):
+        # A weak tap that is still above black can be corrected without
+        # assuming gray. Red here is too low to support a neutral estimate.
+        odd, even = 1600, 600
+        green = (odd**2 + even**2) / (odd + even)
+        raw = np.float32([[[500, green, 420]]])
+        preview.compensate_shadow_chroma(raw, np.ones(3, np.float32), np.float32([1000]))
+        self.assertAlmostEqual(raw[0, 0, 2], green - (even - 420), delta=0.01)
+        self.assertAlmostEqual(raw[0, 0, 1], green, delta=0.01)
+
+    def test_recovery_preserves_reliable_samples_and_never_subtracts_signal(self):
+        rng = np.random.default_rng(20)
+        raw = rng.integers(0, 5000, (32, 256, 3)).astype(np.float32)
+        raw[:, ::3, 1] = 0
+        raw[:, ::5, 2] = 0
+        raw[:, ::7] = [20000, 1000, 0]
+        raw[:, ::11] = [45, 32000, 2]
+        raw[:, ::13] = [0, 100, 57000]
+        recovered = raw.copy()
+        gap = np.linspace(0, 2500, len(raw), dtype=np.float32)
+        preview.compensate_shadow_chroma(recovered, np.float32([1.05, 1, 1.25]), gap)
+        self.assertTrue(np.all(recovered >= raw))
+        self.assertTrue(np.isfinite(recovered).all())
+        np.testing.assert_array_equal(recovered[0], raw[0])
+        bright = raw.max(axis=2) >= 20000
+        np.testing.assert_array_equal(recovered[bright], raw[bright])
+
+    def test_automatic_shadow_profile_tracks_sensor_height_through_rotation(self):
+        camera = np.full((128, 8, 3), [900, 1000, 0], np.uint16)
+        profile = np.repeat(np.float32([0, 1600]), 64)
+        before = camera.copy()
+        with TemporaryDirectory() as root:
+            for flip in (False, True):
+                prefix = f"recovered-{flip}"
+                bgr = preview.render_output_chunk(
+                    camera, output_dir=Path(root), name_prefix=prefix,
+                    white_balance=np.ones(3, np.float32), p2=0, p98=10000,
+                    capture_dir=Path(root), jpeg_exif=preview.build_jpeg_exif(None, None),
+                    flip_output_180=flip, shadow_profile=profile,
+                )
+                native = bgr if flip else bgr[::-1]
+                self.assertGreater(np.ptp(native[0, 0]), 40)
+                self.assertLess(np.ptp(native[-1, 0]), 2)
+                dng = tifffile.imread(next(Path(root).glob(f"{prefix}*.dng")))
+                native_dng = dng if flip else dng[::-1]
+                np.testing.assert_array_equal(native_dng[:64], before[:64])
+                np.testing.assert_array_equal(native_dng[64:], 1000)
+                np.testing.assert_array_equal(camera, before)
+
+    def test_recovered_dng_is_the_only_source_of_jpeg_shadow_correction(self):
+        camera = np.full((71, 16, 3), [1500, 1800, 170], np.float32)
+        profile = np.full(len(camera), 1100, np.float32)
+        wb = np.float32([1.1, 1, 1.3])
+        exif = preview.build_jpeg_exif(None, None)
+        with TemporaryDirectory() as root:
+            path = Path(root)
+            small = preview.render_output_chunk(
+                camera, output_dir=path, name_prefix="recovered", white_balance=wb,
+                p2=0, p98=6000, capture_dir=path, jpeg_exif=exif,
+                flip_output_180=False, shadow_profile=profile,
+                recovery_balance=np.float32([1, 1, 1.25]), low_light=True,
+            )
+            dng = next(path.glob("*.dng"))
+            stored = tifffile.imread(dng)
+            with tifffile.TiffFile(dng) as f:
+                neutral = f.pages[0].tags[50728].value
+                actual = np.array(neutral[::2]) / neutral[1::2]
+                np.testing.assert_allclose(actual, wb.min() / wb, atol=1e-6)
+            self.assertGreater(stored[0, 0, 2], 170)
+            self.assertLess(stored[0, 0, 2], 1440)
+            rgb = preview.render_preview_bgr(
+                stored[::-1], wb, 0, 6000, flip_output_180=False, low_light=True
+            )
+            preview.write_jpeg(path / "check.jpg", rgb, exif)
+            self.assertEqual(dng.with_suffix(".jpg").read_bytes(), (path / "check.jpg").read_bytes())
+            np.testing.assert_array_equal(small, preview.bin2to1_rgb_u8(rgb))
+
+    def test_capture_reference_changes_jpeg_and_dng_metadata_only(self):
+        with TemporaryDirectory() as root:
+            capture = Path(root) / "capture"
+            capture.mkdir()
+            raw = 8 * np.arange(128, dtype="<u2")[:, None] + np.arange(4096, dtype="<u2")
+            raw.tofile(capture / "im000000.bin")
+            (capture / preview.SPEED_CONSTRAINTS_JSON).write_text(json.dumps({
+                "schema_version": 1,
+                "coordinate_system": {"name": "bayer_channel_pixels", "bayer_bin": 2},
+                "cut_positions": [{"id": "start", "x": 2}, {"id": "end", "x": 60}],
+            }))
+
+            def render(name):
+                out = Path(root) / name
+                with (
+                    patch.object(preview, "ENABLE_COLUMN_JITTER_CORRECTION", False),
+                    patch.object(preview, "windowed_cross_correlation", return_value=(
+                        np.linspace(3, 59, 5), np.ones(5), np.ones(5),
+                    )),
+                    patch.object(preview, "estimate_skew_hough", return_value=0.0),
+                    patch.object(preview, "autoexposure", return_value=(0, 5000)),
+                ):
+                    preview.process_preview(
+                        capture, output_dir=out, vibration_compensation=False, show_progress=False,
+                    )
+                path, = out.glob("*.dng")
+                with tifffile.TiffFile(path) as dng:
+                    page = dng.pages[0]
+                    return page.asarray(), page.tags["AsShotNeutral"].value, path.with_suffix(".jpg")
+
+            raw_pixels, auto_neutral, _ = render("automatic")
+            reference = {"dark_rgb": [1600, 800, 50], "light_rgb": [4000, 2800, 1450],
+                         "shadow_chroma_threshold": 1900}
+            (capture / "color_reference.json").write_text(json.dumps(reference))
+            pixels, fitted_neutral, jpeg = render("fitted")
+            np.testing.assert_array_equal(pixels, raw_pixels)
+            self.assertNotEqual(auto_neutral, fitted_neutral)
+
+            # Independently develop the decoded raw counts with the fitted
+            # shadow correction. The JPEG must include it exactly once.
+            ref = preview.capture_neutral_reference(capture)
+            developed = pixels.astype(np.float32)
+            ref.correct(developed)
+            bgr = preview.render_preview_bgr(
+                developed[::-1], 1 / ref.neutral, 0, 5000, flip_output_180=False
+            )
+            expected = Path(root) / "expected.jpg"
+            preview.write_jpeg(expected, bgr, preview.build_jpeg_exif(None, None))
+            self.assertEqual(jpeg.read_bytes(), expected.read_bytes())
+
     def test_shadow_reference_neutralizes_dark_patch_and_keeps_bright_samples(self):
         dark = np.float32([2200, 1950, 450])
         neutral = np.float32([1.1, 1, 0.75])

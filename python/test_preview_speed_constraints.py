@@ -551,6 +551,35 @@ class PreviewSpeedConstraintsTest(unittest.TestCase):
                     self.assertTrue(np.isin(filler, pool).all())
                     self.assertGreater(len(np.unique(filler)), 1)
 
+    def test_original_padding_uses_the_jitter_model_at_its_capture_offset(self):
+        class ConstantView:
+            height = 2
+            width = 32
+            data = np.full((height, width), 4096, np.float32)
+
+            def __getitem__(self, key):
+                return self.data[key]
+
+        model = preview.ColumnJitterModel(
+            np.broadcast_to(np.arange(8), (4, 1, 8)), 2,
+            np.zeros(4), np.full(4, 65535), np.ones(8), paired_readout=True,
+        )
+        # The modeled columns are global 10..17. Sample across either end
+        # of that range, with a portion of the margin outside model support.
+        for prepend, step, expected in (
+            (True, 1, [0, 0, 1, 2, 3]),
+            (False, 1, [5, 6, 7, 0, 0]),
+            (True, -1, [0, 0, 7, 6, 5]),
+            (False, -1, [3, 2, 1, 0, 0]),
+        ):
+            raw = preview.pad_with_capture_background(
+                np.full((4, 2, 3), 4096, np.float32), 7, (ConstantView(),) * 4,
+                edge_position=14, step=step, prepend=prepend, skew=0,
+                jitter_models=model, jitter_x0=10, show_progress=False,
+            )
+            margin = raw[0, :5, 2] if prepend else raw[0, -5:, 2]
+            np.testing.assert_array_equal(margin - 4096, expected)
+
     def test_stack_chronology_and_full_resolution_numbering(self):
         with TemporaryDirectory() as directory:
             capture = Path(directory) / "2026-07-30-00-00-00"
