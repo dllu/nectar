@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <cmath>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -35,22 +34,18 @@ struct ReviewController::Impl {
         static constexpr int buffer_rows = 512;
         static constexpr int cols = 4096;
         static constexpr int preview_cols = cols / 2;
-        static constexpr int crop_cols = cols / 8;
         static constexpr int hist_h = 256;
         static constexpr int hist_w = 512;
         static constexpr int histogram_size = hist_h * hist_w * 3;
 
         CapturePreviewer()
-            : rgb_image((buffer_rows / 2) * preview_cols * 3, 0),
-              rgb_image_cropped((buffer_rows / 2) * crop_cols * 3, 0) {
+            : rgb_image((buffer_rows / 2) * preview_cols * 3, 0) {
             glGenTextures(1, &rgb_texture);
-            glGenTextures(1, &rgb_crop_texture);
             glGenTextures(1, &hist_texture);
         }
 
         ~CapturePreviewer() {
             glDeleteTextures(1, &rgb_texture);
-            glDeleteTextures(1, &rgb_crop_texture);
             glDeleteTextures(1, &hist_texture);
         }
 
@@ -79,32 +74,18 @@ struct ReviewController::Impl {
                 return false;
             }
             generate_preview(raw.data());
+            upload_rgb_texture(rgb_texture, rgb_image.data(), preview_cols,
+                               buffer_rows / 2);
+            upload_rgb_texture(hist_texture, histogram.data(), hist_w, hist_h);
             return true;
         }
 
-        void draw_preview(float max_width) {
-            const int preview_data_width = preview_cols;
-            const int preview_data_height = buffer_rows / 2;
-            float desired_width = static_cast<float>(preview_data_width);
-            if (max_width > 0.0f && max_width < desired_width) {
-                desired_width = max_width;
-            }
-            float preview_scale = desired_width / preview_data_width;
-            if (preview_scale <= 0.0f) preview_scale = 1.0f;
-            const int preview_disp_width =
-                std::max(1, static_cast<int>(std::round(preview_data_width *
-                                                        preview_scale)));
-            const int preview_disp_height =
-                std::max(1, static_cast<int>(std::round(preview_data_height *
-                                                        preview_scale)));
-            draw_image(rgb_texture, rgb_image.data(), preview_cols,
-                       buffer_rows / 2, preview_disp_width,
-                       preview_disp_height);
-            draw_image(rgb_crop_texture, rgb_image_cropped.data(), crop_cols,
-                       buffer_rows / 2, preview_disp_width,
-                       preview_disp_height);
-            draw_image(hist_texture, histogram.data(), hist_w, hist_h, hist_w,
-                       hist_h);
+        void center_zoom() { preview.center_zoom(); }
+
+        void draw_preview(bool flip_horizontal) {
+            preview.draw_zoom_slider();
+            preview.draw_images(rgb_texture, buffer_rows / 2, flip_horizontal);
+            draw_histogram(hist_texture, hist_w, hist_h);
         }
 
        private:
@@ -135,17 +116,6 @@ struct ReviewController::Impl {
                 }
             }
 
-            const int crop_offset = (preview_cols - crop_cols) / 2;
-            for (int i = 0; i < buffer_rows / 2; i++) {
-                for (int j = 0; j < crop_cols; j++) {
-                    const int ind_cropped = (j + crop_cols * i) * 3;
-                    const int ind = (j + crop_offset + preview_cols * i) * 3;
-                    for (int k = 0; k < 3; k++) {
-                        rgb_image_cropped[ind_cropped + k] = rgb_image[ind + k];
-                    }
-                }
-            }
-
             for (int i = 0; i < hist_h; i++) {
                 for (int j = 0; j < hist_w; j++) {
                     const int ind = (j + i * hist_w) * 3;
@@ -156,24 +126,10 @@ struct ReviewController::Impl {
             }
         }
 
-        void draw_image(GLuint texture, const uint8_t* data, int w, int h,
-                        int w_disp, int h_disp) {
-            glBindTexture(GL_TEXTURE_2D, texture);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGB,
-                         GL_UNSIGNED_BYTE, data);
-            ImGui::Image((intptr_t)texture, ImVec2(static_cast<float>(w_disp),
-                                                   static_cast<float>(h_disp)));
-        }
-
         std::vector<uint8_t> rgb_image;
-        std::vector<uint8_t> rgb_image_cropped;
+        PreviewDisplay preview{preview_cols};
         std::array<uint8_t, histogram_size> histogram{};
         GLuint rgb_texture = 0;
-        GLuint rgb_crop_texture = 0;
         GLuint hist_texture = 0;
     };
 
@@ -219,40 +175,33 @@ struct ReviewController::Impl {
     }
 
     void render_review() {
-        if (ImGui::Button("Back", ImVec2(150.0f, nectar::k_button_height))) {
-            mode = Mode::Listing;
-            return;
-        }
-        ImGui::SameLine();
         ImGui::Text("Capture: %s", selected_capture_name.c_str());
-        ImGui::Text("Directory: %s", selected_capture_path.c_str());
+        if (!bin_files.empty()) {
+            ImGui::SameLine(0, 24);
+            ImGui::Text("%s (%d / %zu)",
+                        bin_files[selected_bin_index].filename().c_str(),
+                        selected_bin_index + 1, bin_files.size());
+        }
+        ImGui::SameLine(0, 24);
+        ImGui::TextDisabled("%s", selected_capture_path.c_str());
+        settings.draw();
         ImGui::Separator();
         if (bin_files.empty()) {
             ImGui::Text("No .bin files found in this capture.");
             return;
         }
-        ImGui::Text("File %d / %zu: %s", selected_bin_index + 1,
-                    bin_files.size(),
-                    bin_files[selected_bin_index].filename().c_str());
         if (bin_files.size() > 1) {
-            int slider_value = selected_bin_index;
+            int slider_value = selected_bin_index + 1;
             if (nectar::draw_thick_slider_int(
-                    "frame_index", &slider_value, 0,
-                    static_cast<int>(bin_files.size() - 1))) {
-                select_bin(slider_value);
+                    "Frame", &slider_value, 1,
+                    static_cast<int>(bin_files.size()))) {
+                select_bin(slider_value - 1);
             }
         }
         if (!last_error.empty()) {
             ImGui::TextColored(ImVec4(1, 0, 0, 1), "%s", last_error.c_str());
-        }
-        const float avail_width = ImGui::GetContentRegionAvail().x;
-        previewer.draw_preview(avail_width);
-        ImGui::Separator();
-        ImGui::Text("Metadata:");
-        if (capture_metadata.empty()) {
-            ImGui::Text("<none>");
         } else {
-            ImGui::TextUnformatted(capture_metadata.c_str());
+            previewer.draw_preview(flip_horizontal);
         }
     }
 
@@ -306,7 +255,14 @@ struct ReviewController::Impl {
     void open_capture(const CaptureEntry& entry) {
         selected_capture_path = entry.path.string();
         selected_capture_name = entry.name;
-        capture_metadata = read_metadata(entry.path);
+        // Match the mounting change documented in python/preview.py.
+        // Undated captures use the current live camera orientation.
+        std::tm captured_at{};
+        std::istringstream timestamp(entry.name);
+        timestamp >> std::get_time(&captured_at, "%Y-%m-%d-%H-%M-%S");
+        flip_horizontal = entry.name.size() < 19 || timestamp.fail() ||
+                          captured_at.tm_year + 1900 >= 2026;
+        settings = read_settings(entry.path);
         load_bin_files(entry.path);
         if (!bin_files.empty()) {
             select_bin(0);
@@ -314,6 +270,17 @@ struct ReviewController::Impl {
             last_error = "No .bin files found";
         }
         mode = Mode::Reviewing;
+    }
+
+    void close_capture() {
+        mode = Mode::Listing;
+        bin_files.clear();
+        selected_bin_index = -1;
+        selected_capture_path.clear();
+        selected_capture_name.clear();
+        settings = {};
+        last_error.clear();
+        previewer.center_zoom();
     }
 
     void load_bin_files(const fs::path& path) {
@@ -334,15 +301,20 @@ struct ReviewController::Impl {
         selected_bin_index = bin_files.empty() ? -1 : 0;
     }
 
-    std::string read_metadata(const fs::path& dir) {
-        const fs::path meta_path = dir / "capture_settings.txt";
-        std::ifstream fin(meta_path);
-        if (!fin) {
-            return {};
+    static CaptureSettings read_settings(const fs::path& dir) {
+        CaptureSettings result;
+        std::ifstream fin(dir / "capture_settings.txt");
+        std::string line;
+        while (std::getline(fin, line)) {
+            std::istringstream field(line);
+            std::string key;
+            int value;
+            if (!std::getline(field, key, '=') || !(field >> value)) continue;
+            if (key == "cds_gain") result.cds_gain = value;
+            if (key == "analog_gain") result.analog_gain = value;
+            if (key == "shutterspeed") result.shutterspeed = value;
         }
-        std::stringstream buffer;
-        buffer << fin.rdbuf();
-        return buffer.str();
+        return result;
     }
 
     void select_bin(int index) {
@@ -365,9 +337,10 @@ struct ReviewController::Impl {
 
     std::vector<fs::path> bin_files;
     int selected_bin_index = -1;
+    bool flip_horizontal = true;
     std::string selected_capture_path;
     std::string selected_capture_name;
-    std::string capture_metadata;
+    CaptureSettings settings;
     std::string last_error;
 
     CapturePreviewer previewer;
@@ -385,6 +358,8 @@ ReviewController& ReviewController::operator=(ReviewController&&) noexcept =
 bool ReviewController::mode_is_listing() const {
     return impl_->mode_is_listing();
 }
+
+void ReviewController::close_capture() { impl_->close_capture(); }
 
 void ReviewController::update(std::chrono::steady_clock::time_point now) {
     impl_->update(now);

@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -98,11 +99,9 @@ class NectarCapturer {
     std::atomic<int> frame_id{0};
 
     NectarCapturer()
-        : rgb_image((buffer_rows / 2) * preview_cols * 3, 0),
-          rgb_image_cropped((buffer_rows / 2) * crop_cols * 3, 0),
-          latest_preview(buffer_rows * cols * 2, 0) {
+        : latest_preview(buffer_rows * cols * 2, 0),
+          rgb_image((buffer_rows / 2) * preview_cols * 3, 0) {
         glGenTextures(1, &rgb_texture);
-        glGenTextures(1, &rgb_crop_texture);
         glGenTextures(1, &hist_texture);
     }
 
@@ -113,7 +112,6 @@ class NectarCapturer {
     static constexpr int buffer_rows = 512;
     static constexpr int cols = 4096;
     static constexpr int preview_cols = cols / 2;
-    static constexpr int crop_cols = cols / 8;
 
     std::mutex cam_mtx;
     std::mutex preview_mtx;
@@ -126,19 +124,17 @@ class NectarCapturer {
     std::vector<Array<uint8_t>> raw_buffers;
 
     std::vector<uint8_t> rgb_image;
-    std::vector<uint8_t> rgb_image_cropped;
+    nectar::PreviewDisplay preview{preview_cols};
 
     static constexpr int hist_h = 256;
     static constexpr int hist_w = 512;
     static constexpr int histogram_size = hist_h * hist_w * 3;
 
     GLuint rgb_texture;
-    GLuint rgb_crop_texture;
     GLuint hist_texture;
     WorkQueue task_queue;
 
     std::chrono::steady_clock::time_point last_capture_ts;
-    int dropped_frames = 0;
     std::atomic<int64_t> last_capture_interval_ns{0};
     std::atomic<int64_t> expected_capture_interval_ns{0};
     std::atomic<uint32_t> acquired_counter{0};
@@ -152,7 +148,6 @@ class NectarCapturer {
     int last_shutterspeed = -1;
 
     std::array<uint8_t, histogram_size> histogram;
-    std::atomic<int> preview_crop_offset{(preview_cols - crop_cols) / 2};
     void viz(const uint8_t* const raw_buf) {
         std::array<int, 256> reds;
         std::array<int, 256> greens;
@@ -179,17 +174,6 @@ class NectarCapturer {
                 blues[rgb_image[ind + 2]]++;
             }
         }
-        // punched in crop
-        const int crop_offset = get_crop_offset();
-        for (int i = 0; i < capture_rows / 2; i++) {
-            for (int j = 0; j < crop_cols; j++) {
-                const int ind_cropped = (j + crop_cols * i) * 3;
-                const int ind = (j + crop_offset + preview_cols * i) * 3;
-                for (int k = 0; k < 3; k++) {
-                    rgb_image_cropped[ind_cropped + k] = rgb_image[ind + k];
-                }
-            }
-        }
         // make a histogram
         for (int i = 0; i < hist_h; i++) {
             for (int j = 0; j < hist_w; j++) {
@@ -211,31 +195,6 @@ class NectarCapturer {
                 }
             }
         }
-    }
-
-    void draw_image(const GLuint image_texture, const uint8_t* const image_data,
-                    const int w, const int h, const int w_disp,
-                    const int h_disp, const bool flip_horizontal = false) {
-        glBindTexture(GL_TEXTURE_2D, image_texture);
-
-        // Setup filtering parameters for display
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
-                        GL_CLAMP_TO_EDGE);  // This is required on WebGL for non
-                                            // power-of-two textures
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
-                        GL_CLAMP_TO_EDGE);  // Same
-
-        // Upload pixels into texture
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGB,
-                     GL_UNSIGNED_BYTE, image_data);
-
-        const ImVec2 uv0 =
-            flip_horizontal ? ImVec2(1.0f, 0.0f) : ImVec2(0.0f, 0.0f);
-        const ImVec2 uv1 =
-            flip_horizontal ? ImVec2(0.0f, 1.0f) : ImVec2(1.0f, 1.0f);
-        ImGui::Image((intptr_t)image_texture, ImVec2(w_disp, h_disp), uv0, uv1);
     }
 
     void capture_loop(INectaCamera& cam) {
@@ -430,18 +389,9 @@ class NectarCapturer {
         return cam_max_packet_size.load();
     }
 
-    int get_preview_width() const { return preview_cols; }
-    int get_crop_width() const { return crop_cols; }
-    int get_max_crop_offset() const { return preview_cols - crop_cols; }
-    int get_crop_offset() const {
-        return std::clamp(preview_crop_offset.load(), 0, get_max_crop_offset());
-    }
-    void set_crop_offset(int offset) {
-        const int clamped = std::clamp(offset, 0, get_max_crop_offset());
-        preview_crop_offset.store(clamped);
-    }
+    void draw_zoom_slider() { preview.draw_zoom_slider(); }
 
-    void capture(INectaCamera& cam) {
+    void draw_preview() {
         const auto t0 = std::chrono::steady_clock::now();
         request_preview.store(true);
         bool have_preview = false;
@@ -454,47 +404,29 @@ class NectarCapturer {
         }
 
         const auto t1 = std::chrono::steady_clock::now();
-        ImGui::Text("rows = %d", capture_rows);
         if (have_preview) {
-            const int preview_data_width = preview_cols;
-            const int preview_data_height = capture_rows / 2;
-            const float avail_width = ImGui::GetContentRegionAvail().x;
-            float desired_width = static_cast<float>(preview_data_width);
-            if (avail_width > 0.0f && avail_width < desired_width) {
-                desired_width = avail_width;
-            }
-            float preview_scale = desired_width / preview_data_width;
-            if (preview_scale <= 0.0f) preview_scale = 1.0f;
-            const int preview_disp_width =
-                std::max(1, static_cast<int>(std::round(preview_data_width *
-                                                        preview_scale)));
-            const int preview_disp_height =
-                std::max(1, static_cast<int>(std::round(preview_data_height *
-                                                        preview_scale)));
-            draw_image(rgb_texture, rgb_image.data(), preview_cols,
-                       capture_rows / 2, preview_disp_width,
-                       preview_disp_height, true);
-            draw_image(rgb_crop_texture, rgb_image_cropped.data(), crop_cols,
-                       capture_rows / 2, preview_disp_width,
-                       preview_disp_height, true);
-            draw_image(hist_texture, histogram.data(), hist_w, hist_h, hist_w,
-                       hist_h);
+            nectar::upload_rgb_texture(rgb_texture, rgb_image.data(),
+                                       preview_cols, capture_rows / 2);
+            preview.draw_images(rgb_texture, capture_rows / 2);
+            nectar::upload_rgb_texture(hist_texture, histogram.data(), hist_w,
+                                       hist_h);
+            nectar::draw_histogram(hist_texture, hist_w, hist_h);
+            ImGui::SameLine(0, 24);
         }
         const auto t2 = std::chrono::steady_clock::now();
-        ImGui::Text("capture interval: %ld ns",
+        ImGui::BeginGroup();
+        ImGui::Text("Rows: %d", capture_rows);
+        ImGui::Text("Capture interval: %ld ns",
                     last_capture_interval_ns.load());
-        ImGui::Text("main loop takes:  %ld ns", (t1 - t0).count());
-        ImGui::Text("drawing takes:    %ld ns", (t2 - t1).count());
-        ImGui::Text("fps = %lf", 1e9 / (t2 - last_frame_time).count());
-        if (g_frame_lost_counter) {
-            dropped_frames = static_cast<int>(g_frame_lost_counter->load());
-        }
-        ImGui::Text("dropped frames %d", dropped_frames);
+        ImGui::Text("Processing: %ld ns", (t1 - t0).count());
+        ImGui::Text("Drawing: %ld ns", (t2 - t1).count());
+        ImGui::Text("Preview FPS: %.2f", 1e9 / (t2 - last_frame_time).count());
+        ImGui::EndGroup();
+        ImGui::SameLine(0, 24);
         last_frame_time = t2;
     }
 
     void start_saving() {
-        dropped_frames = 0;
         save.store(true);
         frame_id.store(0);
         last_capture_ts = std::chrono::steady_clock::now();
@@ -505,7 +437,6 @@ class NectarCapturer {
     }
 
     void stop_saving() {
-        dropped_frames = 0;
         save.store(false);
         task_queue.stop();
     }
@@ -661,6 +592,37 @@ struct SdlGlGui {
     }
 };
 
+static void draw_recording_status(ImFont* font, std::chrono::seconds elapsed,
+                                  int frames, uint32_t dropped) {
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    const ImVec2 space = ImGui::GetContentRegionAvail();
+    const float height =
+        std::max(1.0f, space.y - 5 * ImGui::GetTextLineHeightWithSpacing());
+    const float radius = std::min({space.x * 0.2f, height * 0.22f, 160.0f});
+    const float center_x = pos.x + space.x * 0.5f;
+    const float center_y = pos.y + height * 0.4f;
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    draw->AddCircleFilled(ImVec2(center_x, center_y), radius,
+                          IM_COL32(235, 35, 50, 255), 128);
+    ImGui::PushFont(font);
+    const auto centered = [&](float y, const char* text) {
+        const ImVec2 size = ImGui::CalcTextSize(text);
+        draw->AddText(ImVec2(center_x - size.x / 2, y - size.y / 2),
+                      IM_COL32_WHITE, text);
+    };
+    centered(center_y, "REC");
+    const auto seconds = elapsed.count();
+    char text[128];
+    std::snprintf(text, sizeof(text), "%02ld:%02ld:%02ld", seconds / 3600,
+                  seconds / 60 % 60, seconds % 60);
+    centered(center_y + radius + font->FontSize, text);
+    std::snprintf(text, sizeof(text), "%d frames   %u dropped", frames,
+                  dropped);
+    centered(center_y + radius + font->FontSize * 2.5f, text);
+    ImGui::PopFont();
+    ImGui::Dummy(ImVec2(space.x, height));
+}
+
 int main(int argc, char* argv[]) {
     bool enable_diag_logging = false;
     for (int i = 1; i < argc; ++i) {
@@ -683,6 +645,10 @@ int main(int argc, char* argv[]) {
     ImGui_ImplOpenGL3_Init(sdl_gl_gui.glsl_version.c_str());
 
     // Build atlas
+    io.Fonts->AddFontDefault();
+    ImFontConfig recording_font_config;
+    recording_font_config.SizePixels = 39.0f;
+    ImFont* recording_font = io.Fonts->AddFontDefault(&recording_font_config);
     unsigned char* tex_pixels = NULL;
     int tex_w, tex_h;
     io.Fonts->GetTexDataAsRGBA32(&tex_pixels, &tex_w, &tex_h);
@@ -701,6 +667,7 @@ int main(int argc, char* argv[]) {
 
     NectarCapturer nc;
     std::string output_dir;
+    std::chrono::steady_clock::time_point recording_started;
     const auto save_toggle_debounce = std::chrono::milliseconds(500);
     auto last_save_toggle = std::chrono::steady_clock::now() -
                             save_toggle_debounce;
@@ -716,6 +683,7 @@ int main(int argc, char* argv[]) {
         if (nc.save.load() || !cam_status.connected) {
             return;
         }
+        recording_started = std::chrono::steady_clock::now();
         nc.start_saving();
         std::stringstream ss;
         const auto now = std::chrono::system_clock::now();
@@ -803,11 +771,17 @@ int main(int argc, char* argv[]) {
                                           nectar::k_slider_track_height);
             const float row_start_y = ImGui::GetCursorPosY();
             if (nc.save.load()) {
-                if (ImGui::Button("Stop saving", save_button_size)) {
-                    if (allow_save_toggle()) {
-                        stop_capture_session();
-                    }
+                ImGui::PushStyleColor(ImGuiCol_Button,
+                                      IM_COL32(180, 27, 38, 255));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
+                                      IM_COL32(215, 36, 50, 255));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive,
+                                      IM_COL32(152, 21, 32, 255));
+                if (ImGui::Button("Stop saving", save_button_size) &&
+                    allow_save_toggle()) {
+                    stop_capture_session();
                 }
+                ImGui::PopStyleColor(3);
             } else {
                 if (ImGui::Button("Start saving", save_button_size) &&
                     cam_status.connected) {
@@ -835,12 +809,13 @@ int main(int argc, char* argv[]) {
             if (!cam_status.connected) {
                 ImGui::Text("Connect a camera to start saving.");
             }
-            if (!nc.save.load()) {
+            const bool recording = nc.save.load();
+            if (!recording) {
                 bool cds_gain_enabled = nc.cds_gain.load() != 0;
                 const float slider_width =
-                    ImGui::GetContentRegionAvail().x * 0.7f;
+                    ImGui::GetContentRegionAvail().x * 0.24f;
                 ImGui::BeginGroup();
-                if (nectar::draw_large_checkbox_inline("cds_gain",
+                if (nectar::draw_large_checkbox_inline("CDS gain",
                                                        &cds_gain_enabled)) {
                     nc.cds_gain.store(cds_gain_enabled ? 1 : 0);
                 }
@@ -850,72 +825,34 @@ int main(int argc, char* argv[]) {
                 int analog_gain = nc.analog_gain.load();
                 int shutter = nc.shutterspeed.load();
                 if (nectar::draw_thick_slider_int_width(
-                        "analog_gain", &analog_gain, 0, 20, slider_width)) {
+                        "Analog gain", &analog_gain, 0, 20, slider_width)) {
                     nc.analog_gain.store(analog_gain);
                 }
                 ImGui::EndGroup();
-                if (nectar::draw_thick_slider_int("shutterspeed (* 100 ns)",
+                ImGui::SameLine(0.0f, 24.0f);
+                ImGui::BeginGroup();
+                if (nectar::draw_thick_slider_int("Shutter (x 100 ns)",
                                                   &shutter, 0, 10000)) {
                     nc.shutterspeed.store(shutter);
                 }
+                ImGui::EndGroup();
+                nc.draw_zoom_slider();
             } else {
-                ImGui::Text("Saving to: %s", output_dir.c_str());
+                const nectar::CaptureSettings settings{
+                    nc.cds_gain.load(), nc.analog_gain.load(),
+                    nc.shutterspeed.load()};
+                settings.draw();
+                ImGui::TextWrapped("Saving to: %s", output_dir.c_str());
+                const auto elapsed =
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        now - recording_started);
+                draw_recording_status(recording_font, elapsed,
+                                      nc.frame_id.load(), frame_lost.load());
             }
-            ImGui::Text("Zoom preview position");
-            const float slider_height = nectar::k_slider_track_height;
-            const float slider_width = ImGui::GetContentRegionAvail().x;
-            const float handle_ratio =
-                static_cast<float>(nc.get_crop_width()) /
-                static_cast<float>(nc.get_preview_width());
-            const float handle_width = slider_width * handle_ratio;
-            const int max_crop_offset = nc.get_max_crop_offset();
-            // The preview is rendered with a horizontal flip.
-            const int display_crop_offset =
-                max_crop_offset - nc.get_crop_offset();
-            const float slider_travel =
-                std::max(slider_width - handle_width, 0.0f);
-            const float normalized =
-                max_crop_offset > 0
-                    ? static_cast<float>(display_crop_offset) / max_crop_offset
-                    : 0.0f;
-            ImVec2 slider_pos = ImGui::GetCursorScreenPos();
-            const float handle_x =
-                slider_pos.x +
-                (slider_travel > 0 ? normalized * slider_travel : 0.0f);
-            ImGui::InvisibleButton("##crop_slider",
-                                   ImVec2(slider_width, slider_height));
-            ImDrawList* draw_list = ImGui::GetWindowDrawList();
-            const ImU32 track_color = ImGui::GetColorU32(ImGuiCol_FrameBg);
-            const ImU32 border_color = ImGui::GetColorU32(ImGuiCol_Border);
-            const float rounding =
-                std::min(nectar::k_slider_corner_radius, slider_height * 0.5f);
-            ImVec2 slider_end(slider_pos.x + slider_width,
-                              slider_pos.y + slider_height);
-            draw_list->AddRectFilled(slider_pos, slider_end, track_color,
-                                     rounding);
-            ImVec2 handle_min(handle_x, slider_pos.y);
-            ImVec2 handle_max(handle_x + handle_width,
-                              slider_pos.y + slider_height);
-            const ImU32 handle_color = ImGui::GetColorU32(ImGuiCol_SliderGrab);
-            draw_list->AddRectFilled(handle_min, handle_max, handle_color,
-                                     rounding);
-            draw_list->AddRect(handle_min, handle_max, border_color, rounding);
-            if ((ImGui::IsItemActive() && ImGui::GetIO().MouseDown[0]) ||
-                (ImGui::IsItemHovered() && ImGui::IsMouseClicked(0))) {
-                const float mouse_x = ImGui::GetIO().MousePos.x;
-                float new_pos = mouse_x - slider_pos.x - handle_width * 0.5f;
-                new_pos = std::clamp(new_pos, 0.0f, slider_travel);
-                const float denom = slider_travel > 0 ? slider_travel : 1.0f;
-                const float new_norm = new_pos / denom;
-                const int display_offset =
-                    static_cast<int>(std::round(new_norm * max_crop_offset));
-                nc.set_crop_offset(max_crop_offset - display_offset);
-            }
-            ImGui::Dummy(ImVec2(0.0f, 10.0f));
 
             try {
-                if (cam_status.connected) {
-                    nc.capture(cam);
+                if (cam_status.connected && !recording) {
+                    nc.draw_preview();
                 }
             } catch (const Exception& ex) {
                 std::cerr << "Exception " << ex.Name() << " occurred"
@@ -936,7 +873,14 @@ int main(int argc, char* argv[]) {
                                           nectar::k_slider_track_height);
             const float row_start_y = ImGui::GetCursorPosY();
             if (ImGui::Button("Back to Capture", review_button_size)) {
+                review_controller.close_capture();
                 ui_mode = UiMode::Capture;
+            }
+            if (!review_controller.mode_is_listing()) {
+                ImGui::SameLine();
+                if (ImGui::Button("Back to List", review_button_size)) {
+                    review_controller.close_capture();
+                }
             }
             const ImVec2 content_max = ImGui::GetWindowContentRegionMax();
             const float right_x = std::max(ImGui::GetCursorPosX(),
@@ -1024,20 +968,28 @@ int main(int argc, char* argv[]) {
         }
 
         if (ui_mode == UiMode::Capture && cam_status.connected) {
+            ImGui::BeginGroup();
             ImGui::Text("Camera: %s", cam_status.name.c_str());
             ImGui::Text("Serial: %s", cam_status.serial.c_str());
             ImGui::Text("USB link: %s", cam_status.usb_speed.c_str());
-            ImGui::Text("acquired fps: %.2f", last_acq_fps);
-            ImGui::Text("acquired frames (1s): %u", last_acq_count);
-            ImGui::Text("lost fps: %.2f", last_lost_fps);
-            ImGui::Text("lost frames (1s): %u", last_lost_count);
-            ImGui::Text("expected interval: %ld ns",
-                        nc.get_expected_interval_ns());
+            ImGui::EndGroup();
+            ImGui::SameLine(0, 24);
+            ImGui::BeginGroup();
+            ImGui::Text("Acquired FPS: %.2f", last_acq_fps);
+            ImGui::Text("Acquired frames (1s): %u", last_acq_count);
             const int64_t expected_interval = nc.get_expected_interval_ns();
+            ImGui::Text("Expected interval: %ld ns", expected_interval);
             if (expected_interval > 0) {
                 const double expected_fps = 1e9 / expected_interval;
-                ImGui::Text("expected fps: %.2f", expected_fps);
+                ImGui::Text("Expected FPS: %.2f", expected_fps);
             }
+            ImGui::EndGroup();
+            ImGui::SameLine(0, 24);
+            ImGui::BeginGroup();
+            ImGui::Text("Dropped frames: %u", frame_lost.load());
+            ImGui::Text("Lost FPS: %.2f", last_lost_fps);
+            ImGui::Text("Lost frames (1s): %u", last_lost_count);
+            ImGui::EndGroup();
         } else if (ui_mode == UiMode::Capture) {
             ImGui::Text("Camera: not connected");
             if (!cam_status.last_error.empty()) {

@@ -44,6 +44,15 @@ void TouchHandler::apply_to_imgui(SDL_Window* window) {
     }
     if (!have_pos_ && !pending_down_ && !pending_up_ && !active_ &&
         !button_down_) {
+        // On the Jetson, i3 can tile a borderless window while SDL still
+        // reports its original centered position. Override ImGui's global
+        // cursor fallback with window-relative coordinates when hovered.
+        if (SDL_GetMouseFocus() == window) {
+            int x, y;
+            SDL_GetMouseState(&x, &y);
+            ImGui::GetIO().AddMousePosEvent(static_cast<float>(x),
+                                            static_cast<float>(y));
+        }
         return;
     }
     int window_w = 0;
@@ -100,30 +109,30 @@ bool TouchHandler::should_ignore_event(const SDL_Event& event) const {
     return false;
 }
 
-static bool draw_thick_slider_int_impl(const char* label, int* value,
-                                       int min_value, int max_value,
-                                       float max_width) {
+static bool draw_slider_track(int* value, int min_value, int max_value,
+                              float slider_width, float handle_width) {
     const int range = max_value - min_value;
-    if (range <= 0) {
-        return false;
-    }
-    ImGui::Text("%s: %d", label, *value);
-    ImGui::PushID(label);
     const float slider_height = k_slider_track_height;
-    float slider_width = ImGui::GetContentRegionAvail().x;
-    if (max_width > 0.0f) {
-        slider_width = std::min(slider_width, max_width);
-    }
-    slider_width = std::max(slider_width, 100.0f);
-    const float handle_width = std::max(50.0f, slider_width * 0.12f);
     const float slider_travel = std::max(slider_width - handle_width, 0.0f);
-    const float normalized =
-        std::clamp(static_cast<float>(*value - min_value) / range, 0.0f, 1.0f);
-    ImVec2 slider_pos = ImGui::GetCursorScreenPos();
-    const float handle_x =
-        slider_pos.x + (slider_travel > 0 ? normalized * slider_travel : 0.0f);
+    const ImVec2 slider_pos = ImGui::GetCursorScreenPos();
     ImGui::InvisibleButton("##thick_slider",
                            ImVec2(slider_width, slider_height));
+    bool changed = false;
+    const bool interacting =
+        (ImGui::IsItemActive() && ImGui::GetIO().MouseDown[0]) ||
+        (ImGui::IsItemHovered() && ImGui::IsMouseClicked(0));
+    if (interacting && slider_travel > 0.0f) {
+        const float x = ImGui::GetIO().MousePos.x - slider_pos.x -
+                        handle_width * 0.5f;
+        const float t = std::clamp(x / slider_travel, 0.0f, 1.0f);
+        const int new_value =
+            min_value + static_cast<int>(std::round(t * range));
+        changed = new_value != *value;
+        *value = new_value;
+    }
+    const float normalized =
+        std::clamp(static_cast<float>(*value - min_value) / range, 0.0f, 1.0f);
+    const float handle_x = slider_pos.x + normalized * slider_travel;
     ImDrawList* draw_list = ImGui::GetWindowDrawList();
     const ImU32 track_color = ImGui::GetColorU32(ImGuiCol_FrameBg);
     const ImU32 border_color = ImGui::GetColorU32(ImGuiCol_Border);
@@ -137,38 +146,99 @@ static bool draw_thick_slider_int_impl(const char* label, int* value,
     ImVec2 handle_max(handle_x + handle_width, slider_pos.y + slider_height);
     draw_list->AddRectFilled(handle_min, handle_max, handle_color, rounding);
     draw_list->AddRect(handle_min, handle_max, border_color, rounding);
-    bool changed = false;
-    const bool interacting =
-        (ImGui::IsItemActive() && ImGui::GetIO().MouseDown[0]) ||
-        (ImGui::IsItemHovered() && ImGui::IsMouseClicked(0));
-    if (interacting) {
-        const float mouse_x = ImGui::GetIO().MousePos.x;
-        float new_pos = mouse_x - slider_pos.x - handle_width * 0.5f;
-        new_pos = std::clamp(new_pos, 0.0f, slider_travel);
-        const float denom = slider_travel > 0 ? slider_travel : 1.0f;
-        const float new_norm = new_pos / denom;
-        const int new_value =
-            min_value + static_cast<int>(std::round(new_norm * range));
-        if (new_value != *value) {
-            *value = new_value;
-            changed = true;
-        }
-    }
-    ImGui::Dummy(ImVec2(0.0f, 10.0f));
-    ImGui::PopID();
+    ImGui::Spacing();
     return changed;
 }
 
 bool draw_thick_slider_int(const char* label, int* value, int min_value,
                            int max_value) {
-    return draw_thick_slider_int_impl(label, value, min_value, max_value,
-                                      -1.0f);
+    return draw_thick_slider_int_width(label, value, min_value, max_value,
+                                       -1.0f);
 }
 
 bool draw_thick_slider_int_width(const char* label, int* value, int min_value,
                                  int max_value, float max_width) {
-    return draw_thick_slider_int_impl(label, value, min_value, max_value,
-                                      max_width);
+    if (max_value <= min_value) return false;
+    ImGui::Text("%s: %d", label, *value);
+    ImGui::PushID(label);
+    float width = ImGui::GetContentRegionAvail().x;
+    if (max_width > 0.0f) width = std::min(width, max_width);
+    width = std::max(width, 100.0f);
+    const bool changed = draw_slider_track(value, min_value, max_value, width,
+                                           std::max(50.0f, width * 0.12f));
+    ImGui::PopID();
+    return changed;
+}
+
+void CaptureSettings::draw() const {
+    if (!cds_gain && !analog_gain && !shutterspeed) {
+        ImGui::TextDisabled("Capture settings unavailable");
+        return;
+    }
+    ImGui::TextUnformatted("Capture settings");
+    if (cds_gain) {
+        ImGui::SameLine(0, 24);
+        ImGui::Text("CDS gain: %s", *cds_gain ? "on" : "off");
+    }
+    if (analog_gain) {
+        ImGui::SameLine(0, 24);
+        ImGui::Text("Analog gain: %d", *analog_gain);
+    }
+    if (shutterspeed) {
+        ImGui::SameLine(0, 24);
+        ImGui::Text("Shutter: %.1f µs (%d x 100 ns)", *shutterspeed / 10.0,
+                    *shutterspeed);
+    }
+}
+
+void upload_rgb_texture(GLuint texture, const uint8_t* pixels, int width,
+                        int height) {
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGB,
+                 GL_UNSIGNED_BYTE, pixels);
+}
+
+void draw_histogram(ImTextureID texture, int width, int height) {
+    const ImVec2 space = ImGui::GetContentRegionAvail();
+    // Leave room for the camera and acquisition counters alongside the plot.
+    const float w = std::clamp(std::floor(space.x * 0.28f), 1.0f,
+                               static_cast<float>(width));
+    const float h = std::clamp(space.y, 1.0f, static_cast<float>(height));
+    ImGui::Image(texture, ImVec2(w, h));
+}
+
+float PreviewDisplay::display_width() const {
+    return std::clamp(ImGui::GetContentRegionAvail().x, 1.0f,
+                      static_cast<float>(width_));
+}
+
+void PreviewDisplay::draw_zoom_slider() {
+    ImGui::TextUnformatted("Zoom preview position");
+    ImGui::PushID("crop_slider");
+    const float width = display_width();
+    draw_slider_track(&offset_, 0, width_ - crop_width_, width,
+                      width * crop_width_ / width_);
+    ImGui::PopID();
+}
+
+void PreviewDisplay::draw_images(ImTextureID texture, int height,
+                                 bool flip_horizontal) const {
+    const float width = display_width();
+    const ImVec2 size(width,
+                      std::max(1.0f, std::round(height * width / width_)));
+    // Sensor position runs along X. Keep the slider in display coordinates
+    // and apply the camera's orientation to both views of the same texture.
+    const auto u = [&](int x) {
+        const float t = static_cast<float>(x) / width_;
+        return flip_horizontal ? 1.0f - t : t;
+    };
+    ImGui::Image(texture, size, ImVec2(u(0), 0), ImVec2(u(width_), 1));
+    ImGui::Image(texture, size, ImVec2(u(offset_), 0),
+                 ImVec2(u(offset_ + crop_width_), 1));
 }
 
 static bool draw_large_checkbox_impl(const char* label, bool* value,
