@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace nectar {
 
@@ -202,13 +203,66 @@ void upload_rgb_texture(GLuint texture, const uint8_t* pixels, int width,
                  GL_UNSIGNED_BYTE, pixels);
 }
 
-void draw_histogram(ImTextureID texture, int width, int height) {
-    const ImVec2 space = ImGui::GetContentRegionAvail();
-    // Leave room for the camera and acquisition counters alongside the plot.
-    const float w = std::clamp(std::floor(space.x * 0.28f), 1.0f,
-                               static_cast<float>(width));
-    const float h = std::clamp(space.y, 1.0f, static_cast<float>(height));
-    ImGui::Image(texture, ImVec2(w, h));
+void RawHistogram::update(const uint16_t* raw, int rows, const Dark& dark,
+                          uint8_t* rgb) {
+    bins = {};
+    samples = rows / 2 * sensor_width / 2;
+    for (int line = 0; line < rows / 2; ++line, raw += sites) {
+        for (int x = 0; x < sensor_width; x += 2) {
+            const int indices[] = {sensor_width + x, sensor_width + x + 1,
+                                   x, x + 1};
+            int display[4];
+            for (int c = 0; c < 4; ++c) {
+                const int i = indices[c];
+                const int value = raw[i];
+                ++bins[c][value >> 4];
+                // The histogram always counts the original ADC codes.
+                const int black = dark ? static_cast<int>(dark->mean[i]) : 0;
+                display[c] = std::max(0, value - black) >> 8;
+            }
+            *rgb++ = display[0];
+            *rgb++ = (display[1] + display[2]) / 2;
+            *rgb++ = display[3];
+        }
+    }
+}
+
+void RawHistogram::draw() const {
+    static constexpr const char* labels[] = {"R", "G1", "G2", "B"};
+    static constexpr ImU32 colors[] = {
+        IM_COL32(255, 118, 95, 255), IM_COL32(82, 222, 140, 255),
+        IM_COL32(182, 228, 94, 255), IM_COL32(103, 176, 255, 255)};
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const int width = std::clamp(static_cast<int>(avail.x * .30f), 180, 512);
+    const float height = std::clamp((avail.y - 32) / 4, 20.f, 51.f);
+    ImGui::BeginGroup();
+    auto* draw = ImGui::GetWindowDrawList();
+    for (int c = 0; c < 4; ++c) {
+        const auto& plane = bins[c];
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        const int plot_width = width - 150;
+        ImGui::Dummy(ImVec2(width, height));
+        draw->AddRectFilled(pos, ImVec2(pos.x + plot_width, pos.y + height),
+                            IM_COL32(27, 32, 39, 255));
+        // Pool by peak to keep single-code spikes visible at screen resolution.
+        const float scale = (height - 1) / std::log1p(samples);
+        for (int x = 0; x < plot_width; ++x) {
+            const auto first = plane.begin() + x * 4096 / plot_width;
+            const auto end = plane.begin() + (x + 1) * 4096 / plot_width;
+            const int count = *std::max_element(first, end);
+            if (!count) continue;
+            const float y = pos.y + height;
+            draw->AddLine(ImVec2(pos.x + x, y),
+                          ImVec2(pos.x + x, y - scale * std::log1p(count)),
+                          colors[c]);
+        }
+        char text[96];
+        std::snprintf(text, sizeof(text), "%2s  0    %7.3f%%\n    4095 %7.3f%%",
+                      labels[c], 100.0 * plane.front() / samples,
+                      100.0 * plane.back() / samples);
+        draw->AddText(ImVec2(pos.x + plot_width + 8, pos.y), colors[c], text);
+    }
+    ImGui::EndGroup();
 }
 
 float PreviewDisplay::display_width() const {

@@ -41,6 +41,7 @@ set(IMGUI_SOURCES
 add_executable(necta
     ${IMGUI_SOURCES}
     src/main.cpp
+    src/calibration.cpp
     src/review.cpp
     src/utils.cpp
 )

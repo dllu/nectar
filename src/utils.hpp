@@ -4,6 +4,8 @@
 #include <SDL_opengl.h>
 #include <imgui.h>
 
+#include "calibration.hpp"
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -25,7 +27,16 @@ struct CaptureSettings {
 
 void upload_rgb_texture(GLuint texture, const uint8_t* pixels, int width,
                         int height);
-void draw_histogram(ImTextureID texture, int width, int height);
+
+class RawHistogram {
+   public:
+    void update(const uint16_t* raw, int rows, const Dark& dark, uint8_t* rgb);
+    void draw() const;
+
+   private:
+    std::array<std::array<int, 4096>, 4> bins{};
+    int samples = 0;
+};
 
 class PreviewDisplay {
    public:

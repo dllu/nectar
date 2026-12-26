@@ -34,19 +34,13 @@ struct ReviewController::Impl {
         static constexpr int buffer_rows = 512;
         static constexpr int cols = 4096;
         static constexpr int preview_cols = cols / 2;
-        static constexpr int hist_h = 256;
-        static constexpr int hist_w = 512;
-        static constexpr int histogram_size = hist_h * hist_w * 3;
-
         CapturePreviewer()
             : rgb_image((buffer_rows / 2) * preview_cols * 3, 0) {
             glGenTextures(1, &rgb_texture);
-            glGenTextures(1, &hist_texture);
         }
 
         ~CapturePreviewer() {
             glDeleteTextures(1, &rgb_texture);
-            glDeleteTextures(1, &hist_texture);
         }
 
         bool load_file(const fs::path& file_path, std::string& error) {
@@ -62,21 +56,24 @@ struct ReviewController::Impl {
                 error = ss.str();
                 return false;
             }
-            std::vector<uint8_t> raw(expected_bytes);
+            std::vector<uint16_t> raw(expected_bytes / 2);
             std::ifstream fin(file_path, std::ios::binary);
             if (!fin) {
                 error = "Failed to open bin file";
                 return false;
             }
-            fin.read(reinterpret_cast<char*>(raw.data()), raw.size());
+            fin.read(reinterpret_cast<char*>(raw.data()), expected_bytes);
             if (!fin) {
                 error = "Failed to read bin file";
                 return false;
             }
-            generate_preview(raw.data());
+            if (file_path.parent_path() != dark_dir) {
+                dark_dir = file_path.parent_path();
+                dark = read_dark(dark_dir / "dark_profile.txt");
+            }
+            histogram.update(raw.data(), buffer_rows, dark, rgb_image.data());
             upload_rgb_texture(rgb_texture, rgb_image.data(), preview_cols,
                                buffer_rows / 2);
-            upload_rgb_texture(hist_texture, histogram.data(), hist_w, hist_h);
             return true;
         }
 
@@ -85,52 +82,16 @@ struct ReviewController::Impl {
         void draw_preview(bool flip_horizontal) {
             preview.draw_zoom_slider();
             preview.draw_images(rgb_texture, buffer_rows / 2, flip_horizontal);
-            draw_histogram(hist_texture, hist_w, hist_h);
+            histogram.draw();
         }
 
        private:
-        void generate_preview(const uint8_t* raw_buf) {
-            std::array<int, 256> reds;
-            std::array<int, 256> greens;
-            std::array<int, 256> blues;
-            std::fill(reds.begin(), reds.end(), 0);
-            std::fill(greens.begin(), greens.end(), 0);
-            std::fill(blues.begin(), blues.end(), 0);
-            std::fill(histogram.begin(), histogram.end(), 0);
-
-            for (int i = 0; i < buffer_rows / 2; i++) {
-                for (int j = 0; j < preview_cols; j++) {
-                    const int ind = (j + preview_cols * i) * 3;
-                    rgb_image[ind] =
-                        raw_buf[2 * ((2 * i + 1) * cols + 2 * j) + 1];
-                    rgb_image[ind + 1] =
-                        (raw_buf[2 * ((2 * i + 1) * cols + (2 * j + 1)) + 1] +
-                         raw_buf[2 * (2 * i * cols + 2 * j) + 1]) /
-                        2;
-                    rgb_image[ind + 2] =
-                        raw_buf[2 * (2 * i * cols + (2 * j + 1)) + 1];
-
-                    reds[rgb_image[ind]]++;
-                    greens[rgb_image[ind + 1]]++;
-                    blues[rgb_image[ind + 2]]++;
-                }
-            }
-
-            for (int i = 0; i < hist_h; i++) {
-                for (int j = 0; j < hist_w; j++) {
-                    const int ind = (j + i * hist_w) * 3;
-                    histogram[ind + 0] = (i * 100 < reds[j / 2]) ? 255 : 0;
-                    histogram[ind + 1] = (i * 100 < greens[j / 2]) ? 255 : 0;
-                    histogram[ind + 2] = (i * 100 < blues[j / 2]) ? 255 : 0;
-                }
-            }
-        }
-
         std::vector<uint8_t> rgb_image;
         PreviewDisplay preview{preview_cols};
-        std::array<uint8_t, histogram_size> histogram{};
+        RawHistogram histogram;
+        fs::path dark_dir;
+        Dark dark;
         GLuint rgb_texture = 0;
-        GLuint hist_texture = 0;
     };
 
     enum class Mode { Listing, Reviewing };
@@ -219,7 +180,7 @@ struct ReviewController::Impl {
         for (; it != end; it.increment(ec)) {
             if (ec) break;
             const fs::directory_entry& entry = *it;
-            if (!entry.is_directory()) continue;
+            if (!entry.is_directory() || entry.path().filename() == ".dark") continue;
             CaptureEntry ce;
             ce.path = entry.path();
             ce.name = entry.path().filename().string();

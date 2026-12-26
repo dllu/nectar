@@ -95,14 +95,13 @@ class NectarCapturer {
     std::atomic<bool> save{false};
     std::atomic<int> analog_gain{10};
     std::atomic<int> cds_gain{1};
-    std::atomic<int> shutterspeed{2000};
+    std::atomic<int> shutterspeed{nectar::default_shutter};
     std::atomic<int> frame_id{0};
 
     NectarCapturer()
-        : latest_preview(buffer_rows * cols * 2, 0),
+        : latest_preview(buffer_rows * cols, 0),
           rgb_image((buffer_rows / 2) * preview_cols * 3, 0) {
         glGenTextures(1, &rgb_texture);
-        glGenTextures(1, &hist_texture);
     }
 
    private:
@@ -112,9 +111,9 @@ class NectarCapturer {
     static constexpr int cols = 4096;
     static constexpr int preview_cols = cols / 2;
 
-    std::mutex cam_mtx;
     std::mutex preview_mtx;
-    std::vector<uint8_t> latest_preview;
+    std::vector<uint16_t> latest_preview;
+    nectar::Dark preview_dark;
     int preview_rows = 0;  // Published with latest_preview under preview_mtx.
     std::atomic<bool> request_preview{false};
     std::atomic<bool> capture_running{false};
@@ -125,12 +124,8 @@ class NectarCapturer {
     std::vector<uint8_t> rgb_image;
     nectar::PreviewDisplay preview{preview_cols};
 
-    static constexpr int hist_h = 256;
-    static constexpr int hist_w = 512;
-    static constexpr int histogram_size = hist_h * hist_w * 3;
-
+    nectar::RawHistogram histogram;
     GLuint rgb_texture;
-    GLuint hist_texture;
     WorkQueue task_queue;
 
     std::chrono::steady_clock::time_point last_capture_ts;
@@ -146,54 +141,50 @@ class NectarCapturer {
     int shutter_min = 1;
     int shutter_max = shutter_limit;
 
-    std::array<uint8_t, histogram_size> histogram;
-    void viz(const uint8_t* const raw_buf, int capture_rows) {
-        std::array<int, 256> reds;
-        std::array<int, 256> greens;
-        std::array<int, 256> blues;
-        std::fill(reds.begin(), reds.end(), 0);
-        std::fill(greens.begin(), greens.end(), 0);
-        std::fill(blues.begin(), blues.end(), 0);
+    enum class Calibration { Idle, Current, Sweep };
+    std::atomic<Calibration> calibration{Calibration::Idle};
+    std::atomic<bool> cancel_dark{false};
+    std::mutex session_mtx;
+    nectar::SensorSettings sensor;
+    nectar::Dark active_dark;
+    std::string message;
+    std::string recording_dir;
+    bool settled = false;
+    std::atomic<bool> write_error{false};
+    std::chrono::steady_clock::time_point first_block, last_block;
 
-        std::fill(histogram.begin(), histogram.end(), 0);
-        // make image from raw buffer
-        for (int i = 0; i < capture_rows / 2; i++) {
-            for (int j = 0; j < preview_cols; j++) {
-                const int ind = (j + preview_cols * i) * 3;
-                rgb_image[ind] = raw_buf[2 * ((2 * i + 1) * cols + 2 * j) + 1];
-                rgb_image[ind + 1] =
-                    (raw_buf[2 * ((2 * i + 1) * cols + (2 * j + 1)) + 1] +
-                     raw_buf[2 * (2 * i * cols + 2 * j) + 1]) /
-                    2;
-                rgb_image[ind + 2] =
-                    raw_buf[2 * (2 * i * cols + (2 * j + 1)) + 1];
+    void notify(std::string text) {
+        std::lock_guard<std::mutex> lock(session_mtx);
+        message = std::move(text);
+    }
 
-                reds[rgb_image[ind]]++;
-                greens[rgb_image[ind + 1]]++;
-                blues[rgb_image[ind + 2]]++;
+    void calibrate(INectaCamera& cam, int rows, int gain) {
+        const bool sweep = calibration.load() == Calibration::Sweep;
+        std::string result;
+        try {
+            const int first = sweep ? 0 : gain;
+            const int last = sweep ? nectar::max_gain : gain;
+            for (int g = first; g <= last; ++g) {
+                if (!capture_running.load() || cancel_dark.load()) {
+                    result = "Calibration stopped. Completed profiles kept.";
+                    break;
+                }
+                notify("Measuring dark at gain " + std::to_string(g) +
+                       (sweep ? " of " + std::to_string(last) : ""));
+                cam.SetGain(g);
+                if (cam.GetGain() != static_cast<unsigned>(g))
+                    throw std::runtime_error("Gain readback failed");
+                nectar::measure_dark(cam, rows);
             }
+            if (result.empty())
+                result = sweep ? "Saved 21 dark profiles" : "Saved dark profile";
+        } catch (const Exception& ex) {
+            result = std::string("Calibration failed: ") + ex.Message();
+        } catch (const std::exception& ex) {
+            result = ex.what();
         }
-        // make a histogram
-        for (int i = 0; i < hist_h; i++) {
-            for (int j = 0; j < hist_w; j++) {
-                const int ind = (j + i * hist_w) * 3;
-                if (i * 100 < reds[j / 2]) {
-                    histogram[ind + 0] = 255;
-                } else {
-                    histogram[ind + 0] = 0;
-                }
-                if (i * 100 < greens[j / 2]) {
-                    histogram[ind + 1] = 255;
-                } else {
-                    histogram[ind + 1] = 0;
-                }
-                if (i * 100 < blues[j / 2]) {
-                    histogram[ind + 2] = 255;
-                } else {
-                    histogram[ind + 2] = 0;
-                }
-            }
-        }
+        cam.SetGain(gain);
+        notify(result);
     }
 
     void capture_loop(INectaCamera& cam, int applied_shutter) {
@@ -204,7 +195,11 @@ class NectarCapturer {
         last_preview_ts =
             std::chrono::steady_clock::now() - std::chrono::milliseconds(33);
         auto last_cam_acq_check = std::chrono::steady_clock::now();
+        int settling = 0;
+        const auto min_period = cam.GetLinePeriod() * 1e-7;
+        nectar::Dark dark;
         while (capture_running.load()) {
+            bool changed = false;
             if (!save.load()) {
                 int requested_shutter = shutterspeed.load();
                 const int current_gain = analog_gain.load();
@@ -212,7 +207,10 @@ class NectarCapturer {
                 if (current_gain != last_analog_gain ||
                     current_cds != last_cds_gain ||
                     requested_shutter != applied_shutter) {
-                    std::lock_guard<std::mutex> lock(cam_mtx);
+                    std::lock_guard<std::mutex> lock(session_mtx);
+                    if (save.load()) continue;
+                    settled = false;
+                    changed = true;
                     if (current_gain != last_analog_gain) {
                         cam.SetGain(current_gain);
                         last_analog_gain = current_gain;
@@ -235,7 +233,8 @@ class NectarCapturer {
                     }
                 }
             }
-            const double line_period_s = applied_shutter * 1e-7 + 2.1e-6;
+            const double line_period_s =
+                std::max(min_period, applied_shutter * 1e-7 + 2.1e-6);
             const int new_rows_desired =
                 2 * std::ceil(1.0 / 30.0 / line_period_s);
 
@@ -248,28 +247,32 @@ class NectarCapturer {
                          std::min(static_cast<int>(cam.GetMaxImageSizeY()),
                                   std::min(buffer_rows, new_rows)));
             if (capture_rows != new_capture_rows) {
-                std::lock_guard<std::mutex> lock(cam_mtx);
                 cam.SetAcquire(false);
                 cam.SetImageSizeX(cols);
                 cam.SetImageSizeY(new_capture_rows);
                 cam.SetAcquire(true);
                 capture_rows = new_capture_rows;
-                raw_buffers.clear();
-                const size_t needed =
-                    static_cast<size_t>(capture_rows) * cols * 2;
-                std::lock_guard<std::mutex> preview_lock(preview_mtx);
-                if (latest_preview.size() < needed) {
-                    latest_preview.resize(needed);
-                }
+                changed = true;
             }
 
+            const bool taking_dark = calibrating();
+            if (taking_dark) {
+                calibrate(cam, capture_rows, last_analog_gain);
+                changed = true;
+            }
+            if (changed) {
+                const auto applied = nectar::read_sensor(cam);
+                dark = nectar::find_dark(applied, taking_dark ? nullptr : dark);
+                std::lock_guard<std::mutex> lock(session_mtx);
+                sensor = applied;
+                active_dark = dark;
+                settled = false;
+                settling = 3;
+                if (taking_dark) calibration.store(Calibration::Idle);
+            }
             expected_capture_interval_ns.store(
                 static_cast<int64_t>(line_period_s * (capture_rows / 2) * 1e9));
-            BufferPtr raw_image;
-            {
-                std::lock_guard<std::mutex> lock(cam_mtx);
-                raw_image = cam.GetRawDataPtr(true);
-            }
+            auto raw_image = cam.GetRawDataPtr(true);
             const auto t_capture_1 = std::chrono::steady_clock::now();
             last_capture_interval_ns.store(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -277,14 +280,22 @@ class NectarCapturer {
                     .count());
             last_capture_ts = t_capture_1;
 
-            if (raw_image == BufferPtr::Null) {
+            if (raw_image == BufferPtr::Null || !raw_image.Body()) {
                 continue;
             }
             acquired_counter.fetch_add(1);
+            if (settling > 0 && --settling == 0) {
+                std::lock_guard<std::mutex> lock(session_mtx);
+                settled = true;
+            }
             const auto now = std::chrono::steady_clock::now();
             if (now - last_cam_acq_check >= std::chrono::seconds(1)) {
-                std::lock_guard<std::mutex> lock(cam_mtx);
                 try {
+                    if (!save.load()) {
+                        const float temperature = cam.GetTemperature();
+                        std::lock_guard<std::mutex> lock(session_mtx);
+                        sensor.temperature = temperature;
+                    }
                     cam_acquired_total.store(cam.GetNumOfAcquiredFrames());
                     if (cam.GetLinePeriodAvailable()) {
                         cam_line_period.store(cam.GetLinePeriod());
@@ -302,45 +313,32 @@ class NectarCapturer {
             }
 
             if (save.load()) {
+                std::lock_guard<std::mutex> lock(session_mtx);
+                if (!save.load()) continue;
                 const size_t needed =
                     static_cast<size_t>(capture_rows) * cols * 2;
                 Array<uint8_t> raw_copy(needed);
                 std::memcpy(raw_copy.Data(), raw_image.Body(), needed);
                 raw_buffers.push_back(std::move(raw_copy));
                 if (raw_buffers.size() * capture_rows == buffer_rows) {
+                    if (frame_id.load() == 0) first_block = t_capture_1;
+                    last_block = t_capture_1;
                     task_queue.enqueue(std::packaged_task<void()>(
-                        [frame_id = frame_id.load(), buffer_rows = buffer_rows,
-                         capture_rows = capture_rows, cols = cols,
-                         raw_buffers = std::move(raw_buffers)]() mutable {
-                            std::vector<uint8_t> buf(buffer_rows * cols * 2);
-                            int buffer_row_id = 0;
-                            for (const auto& raw_image : raw_buffers) {
-                                for (int i = 0; i < capture_rows; i++) {
-                                    for (int j = 0; j < cols; j++) {
-                                        for (int k = 0; k < 2; k++) {
-                                            buf[2 * (buffer_row_id * cols + j) +
-                                                k] =
-                                                raw_image[2 * (i * cols + j) +
-                                                          k];
-                                        }
-                                    }
-                                    buffer_row_id =
-                                        (buffer_row_id + 1) % buffer_rows;
-                                }
+                        [this, id = frame_id.fetch_add(1), dir = recording_dir,
+                         buffers = std::move(raw_buffers)]() {
+                            std::ostringstream name;
+                            name << dir << "/im" << std::setfill('0')
+                                 << std::setw(6) << id << ".bin";
+                            std::ofstream out(name.str(), std::ios::binary);
+                            for (const auto& buf : buffers)
+                                out.write(reinterpret_cast<const char*>(buf.Data()),
+                                          buf.Size());
+                            out.close();
+                            if (!out) {
+                                write_error.store(true);
+                                std::cerr << "Write failed: " << name.str() << '\n';
                             }
-
-                            std::ofstream fout;
-                            std::stringstream ss;
-
-                            ss << "im" << std::setfill('0') << std::setw(6)
-                               << frame_id << ".bin";
-                            fout.open(ss.str(),
-                                      std::ios::out | std::ios::binary);
-                            fout.write(reinterpret_cast<char*>(buf.data()),
-                                       buf.size());
-                            fout.close();
                         }));
-                    frame_id.store(frame_id.load() + 1);
                     raw_buffers.clear();
                 }
             } else {
@@ -354,6 +352,7 @@ class NectarCapturer {
                         std::memcpy(latest_preview.data(), raw_image.Body(),
                                     needed);
                         preview_rows = capture_rows;
+                        preview_dark = dark;
                         last_preview_ts = now;
                         request_preview.store(false);
                     }
@@ -365,6 +364,9 @@ class NectarCapturer {
    public:
     void start_capture_thread(INectaCamera& cam) {
         if (capture_running.load()) return;
+        settled = false;
+        active_dark.reset();
+        message.clear();
         // Query the active video mode before the worker takes over the camera.
         shutter_min = cam.GetFeatureMin(Feature::Shutter);
         const int camera_max = cam.GetFeatureMax(Feature::Shutter);
@@ -374,12 +376,28 @@ class NectarCapturer {
         const int applied_shutter = cam.GetShutter();
         capture_running.store(true);
         capture_thread = std::thread([this, &cam, applied_shutter]() {
-            capture_loop(cam, applied_shutter);
+            try {
+                capture_loop(cam, applied_shutter);
+                return;
+            } catch (const Exception& ex) {
+                notify(std::string("Camera error: ") + ex.Message());
+            } catch (const std::exception& ex) {
+                notify(ex.what());
+            }
+            std::cerr << "Capture thread stopped: " << error_message() << '\n';
+            calibration.store(Calibration::Idle);
+            capture_running.store(false);
         });
     }
 
+    bool recording_failed() const { return write_error.load(); }
+
+    std::string error_message() {
+        std::lock_guard<std::mutex> lock(session_mtx);
+        return message;
+    }
+
     void stop_capture_thread() {
-        if (!capture_running.load()) return;
         capture_running.store(false);
         if (capture_thread.joinable()) {
             capture_thread.join();
@@ -426,7 +444,8 @@ class NectarCapturer {
             std::lock_guard<std::mutex> lock(preview_mtx);
             capture_rows = preview_rows;
             if (capture_rows > 0) {
-                viz(latest_preview.data(), capture_rows);
+                histogram.update(latest_preview.data(), capture_rows,
+                                 preview_dark, rgb_image.data());
             }
         }
 
@@ -435,9 +454,7 @@ class NectarCapturer {
             nectar::upload_rgb_texture(rgb_texture, rgb_image.data(),
                                        preview_cols, capture_rows / 2);
             preview.draw_images(rgb_texture, capture_rows / 2);
-            nectar::upload_rgb_texture(hist_texture, histogram.data(), hist_w,
-                                       hist_h);
-            nectar::draw_histogram(hist_texture, hist_w, hist_h);
+            histogram.draw();
             ImGui::SameLine(0, 24);
         }
         const auto t2 = std::chrono::steady_clock::now();
@@ -453,19 +470,105 @@ class NectarCapturer {
         last_frame_time = t2;
     }
 
-    void start_saving() {
-        save.store(true);
-        frame_id.store(0);
-        last_capture_ts = std::chrono::steady_clock::now();
-        if (g_frame_lost_counter) {
-            g_frame_lost_counter->store(0);
+    bool calibrating() const { return calibration.load() != Calibration::Idle; }
+
+    void draw_calibration() {
+        if (calibrating()) {
+            if (ImGui::Button("Cancel dark", ImVec2(185, nectar::k_slider_track_height)))
+                cancel_dark.store(true);
+        } else if (ImGui::Button("Calibrate dark", ImVec2(185, nectar::k_slider_track_height))) {
+            ImGui::OpenPopup("Lens cap calibration");
         }
+        if (ImGui::BeginPopupModal("Lens cap calibration", nullptr,
+                                   ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("Cover the lens completely. Leave the cap on until done.");
+            ImGui::Text("Shutter %.1f us   /   CDS %d   /   Gain %d",
+                        shutterspeed.load() / 10.0, cds_gain.load(), analog_gain.load());
+            ImGui::TextUnformatted("Each verified result replaces the dark for that gain, CDS and shutter.");
+            const ImVec2 size(180, nectar::k_slider_track_height);
+            auto start = [&](Calibration mode) {
+                cancel_dark.store(false);
+                calibration.store(mode);
+                ImGui::CloseCurrentPopup();
+            };
+            if (ImGui::Button("Current gain", size)) start(Calibration::Current);
+            ImGui::SameLine();
+            if (ImGui::Button("All gains 0-20", size)) start(Calibration::Sweep);
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", size)) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+        ImGui::SameLine(0, 18);
+        ImGui::BeginGroup();
+        std::lock_guard<std::mutex> lock(session_mtx);
+        ImGui::Text("Raw16   12 bit   %.1f C   Black offset %d", sensor.temperature,
+                    sensor.black);
+        if (active_dark) {
+            const auto& d = active_dark->settings;
+            const bool stale = std::abs(d.temperature - sensor.temperature) > 3;
+            const bool different = d.shutter != sensor.shutter;
+            ImGui::TextColored((stale || different) ? ImVec4(1, .65f, .22f, 1) : ImVec4(.43f, .9f, .72f, 1),
+                               "Dark: gain %d, %.1f C, %.1f us%s", d.gain,
+                               d.temperature, d.shutter / 10.0,
+                               stale ? "   Recalibrate" : (different ? "   Nearest" : ""));
+        } else {
+            ImGui::TextColored(ImVec4(1, .65f, .22f, 1),
+                               "No matching dark. RAW will still be saved.");
+        }
+        if (!message.empty()) ImGui::TextUnformatted(message.c_str());
+        else if (!settled) ImGui::TextUnformatted("Waiting for exposure to settle");
+        else ImGui::Text("Shutter %.1f us", sensor.shutter / 10.0);
+        ImGui::EndGroup();
+    }
+
+    bool ready_to_record() {
+        std::lock_guard<std::mutex> lock(session_mtx);
+        return settled && !calibrating() && sensor.shutter == shutterspeed.load() &&
+               sensor.gain == analog_gain.load() && sensor.cds == cds_gain.load();
+    }
+
+    bool start_saving(const std::string& dir) {
+        std::lock_guard<std::mutex> lock(session_mtx);
+        if (save.load() || calibrating() || !capture_running.load()) return false;
+        if (!settled || sensor.shutter != shutterspeed.load() ||
+            sensor.gain != analog_gain.load() || sensor.cds != cds_gain.load()) {
+            return false;
+        }
+        try {
+            nectar::write_settings(dir, sensor, active_dark);
+        } catch (const std::exception& ex) {
+            message = std::string("Cannot start recording: ") + ex.what();
+            return false;
+        }
+        recording_dir = dir;
+        write_error.store(false);
+        frame_id.store(0);
+        if (g_frame_lost_counter) g_frame_lost_counter->store(0);
         task_queue.run_tasks(4);
+        message.clear();
+        save.store(true);
+        return true;
     }
 
     void stop_saving() {
-        save.store(false);
+        std::lock_guard<std::mutex> lock(session_mtx);
+        if (!save.exchange(false)) return;
         task_queue.stop();
+        raw_buffers.clear();
+        std::ofstream out(recording_dir + "/capture_settings.txt", std::ios::app);
+        const int count = frame_id.load();
+        out << "blocks=" << count << '\n';
+        if (g_frame_lost_counter)
+            out << "lost_frames=" << g_frame_lost_counter->load() << '\n';
+        if (count > 1) {
+            // Host arrival interval averaged over complete 256-pair blocks.
+            const std::chrono::duration<double, std::nano> elapsed =
+                last_block - first_block;
+            out << "measured_line_period_ns=" << std::setprecision(10)
+                << elapsed.count() / ((count - 1) * (buffer_rows / 2.0)) << '\n';
+        }
+        out.close();
+        if (!out || write_error.load()) message = "Recording incomplete. Check disk";
     }
 };
 
@@ -521,6 +624,7 @@ void connect_camera(INectaCamera& cam, CameraStatus& status, NectarCapturer& nc)
         cam.SetEnableImageThread(false);
         cam.AllocRawFrames(64);
         cam.SetPacketSize(cam.GetMaxPacketSize());
+        nectar::configure_raw(cam);
         cam.SetAcquire(true);
         cam.FrameLost().SetVideoSourceCallback(on_frame_lost);
         if (g_frame_lost_counter) {
@@ -537,6 +641,9 @@ void connect_camera(INectaCamera& cam, CameraStatus& status, NectarCapturer& nc)
         disconnect_camera(cam, status);
         status.last_error =
             std::string("Connect failed: ") + ex.Name() + " " + ex.Message();
+    } catch (const std::exception& ex) {
+        disconnect_camera(cam, status);
+        status.last_error = ex.what();
     } catch (...) {
         disconnect_camera(cam, status);
         status.last_error = "Connect failed: unknown error";
@@ -708,24 +815,18 @@ int main(int argc, char* argv[]) {
         return true;
     };
     auto start_capture_session = [&]() {
-        if (nc.save.load() || !cam_status.connected) {
+        if (nc.save.load() || nc.calibrating() || !cam_status.connected ||
+            ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
             return;
         }
-        recording_started = std::chrono::steady_clock::now();
-        nc.start_saving();
         std::stringstream ss;
         const auto now = std::chrono::system_clock::now();
         const time_t itt = std::chrono::system_clock::to_time_t(now);
         const auto gt = std::gmtime(&itt);
         ss << nectar::k_capture_root << "/" << std::put_time(gt, "%F-%H-%M-%S");
-        output_dir = ss.str();
-        std::filesystem::create_directory(output_dir);
-        std::filesystem::current_path(output_dir);
-        std::ofstream settings_file(output_dir + "/capture_settings.txt");
-        if (settings_file.is_open()) {
-            settings_file << "cds_gain=" << nc.cds_gain.load() << '\n';
-            settings_file << "analog_gain=" << nc.analog_gain.load() << '\n';
-            settings_file << "shutterspeed=" << nc.shutterspeed.load() << '\n';
+        if (nc.start_saving(ss.str())) {
+            recording_started = std::chrono::steady_clock::now();
+            output_dir = ss.str();
         }
     };
     auto stop_capture_session = [&]() {
@@ -783,6 +884,14 @@ int main(int argc, char* argv[]) {
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoResize);
         const auto now = std::chrono::steady_clock::now();
         if (ui_mode == UiMode::Capture) {
+            if (nc.save.load() && nc.recording_failed()) nc.stop_saving();
+            if (cam_status.connected && !nc.is_capture_running()) {
+                nc.stop_capture_thread();
+                nc.stop_saving();
+                disconnect_camera(cam, cam_status);
+                cam_status.last_error = nc.error_message();
+                cam_status.last_poll = now;
+            }
             if (now - cam_status.last_poll >= poll_interval) {
                 cam_status.last_poll = now;
                 if (!cam_status.connected) {
@@ -794,6 +903,8 @@ int main(int argc, char* argv[]) {
             const ImVec2 quit_button_size(220.0f,
                                           nectar::k_slider_track_height);
             const float row_start_y = ImGui::GetCursorPosY();
+            ImGui::BeginDisabled(!nc.save.load() &&
+                                 (!cam_status.connected || !nc.ready_to_record()));
             if (nc.save.load()) {
                 ImGui::PushStyleColor(ImGuiCol_Button,
                                       IM_COL32(180, 27, 38, 255));
@@ -814,13 +925,23 @@ int main(int argc, char* argv[]) {
                     }
                 }
             }
+            ImGui::EndDisabled();
+            if (cam_status.connected && !nc.save.load()) {
+                ImGui::SameLine(0, 16);
+                nc.draw_calibration();
+                ImGui::SameLine(850);
+                ImGui::BeginDisabled(nc.calibrating());
+                if (ImGui::Button("100 us", ImVec2(110, nectar::k_slider_track_height)))
+                    nc.shutterspeed.store(nectar::default_shutter);
+                ImGui::EndDisabled();
+            }
             const ImVec2 content_max = ImGui::GetWindowContentRegionMax();
             const float right_group_width =
                 quit_button_size.x + save_button_size.x + 8.0f;
             const float right_group_x = std::max(
                 ImGui::GetCursorPosX(), content_max.x - right_group_width);
             ImGui::SetCursorPos(ImVec2(right_group_x, row_start_y));
-            ImGui::BeginDisabled(nc.save.load());
+            ImGui::BeginDisabled(nc.save.load() || nc.calibrating());
             if (ImGui::Button("Review captures", save_button_size)) {
                 ui_mode = UiMode::Review;
             }
@@ -835,6 +956,7 @@ int main(int argc, char* argv[]) {
             }
             const bool recording = nc.save.load();
             if (!recording) {
+                ImGui::BeginDisabled(nc.calibrating());
                 bool cds_gain_enabled = nc.cds_gain.load() != 0;
                 const float slider_width =
                     ImGui::GetContentRegionAvail().x * 0.24f;
@@ -848,7 +970,7 @@ int main(int argc, char* argv[]) {
                 ImGui::BeginGroup();
                 int analog_gain = nc.analog_gain.load();
                 if (nectar::draw_thick_slider_int_width(
-                        "Analog gain", &analog_gain, 0, 20, slider_width)) {
+                        "Analog gain", &analog_gain, 0, nectar::max_gain, slider_width)) {
                     nc.analog_gain.store(analog_gain);
                 }
                 ImGui::EndGroup();
@@ -856,6 +978,7 @@ int main(int argc, char* argv[]) {
                 ImGui::BeginGroup();
                 nc.draw_shutter_slider();
                 ImGui::EndGroup();
+                ImGui::EndDisabled();
                 nc.draw_zoom_slider();
             } else {
                 const nectar::CaptureSettings settings{
@@ -1061,6 +1184,7 @@ int main(int argc, char* argv[]) {
         SDL_GL_SwapWindow(sdl_gl_gui.window);
     }
     nc.stop_capture_thread();
+    nc.stop_saving();
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplSDL2_Shutdown();
     ImGui::DestroyContext();
