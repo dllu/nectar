@@ -108,7 +108,6 @@ class NectarCapturer {
    private:
     std::chrono::time_point<std::chrono::steady_clock> last_frame_time;
     std::chrono::steady_clock::time_point last_preview_ts;
-    int capture_rows = 192;
     static constexpr int buffer_rows = 512;
     static constexpr int cols = 4096;
     static constexpr int preview_cols = cols / 2;
@@ -116,7 +115,7 @@ class NectarCapturer {
     std::mutex cam_mtx;
     std::mutex preview_mtx;
     std::vector<uint8_t> latest_preview;
-    bool preview_ready = false;
+    int preview_rows = 0;  // Published with latest_preview under preview_mtx.
     std::atomic<bool> request_preview{false};
     std::atomic<bool> capture_running{false};
     std::thread capture_thread;
@@ -143,12 +142,12 @@ class NectarCapturer {
     std::atomic<float> cam_frame_rate{0.0f};
     std::atomic<unsigned int> cam_packet_size{0};
     std::atomic<unsigned int> cam_max_packet_size{0};
-    int last_analog_gain = -1;
-    int last_cds_gain = -1;
-    int last_shutterspeed = -1;
+    static constexpr int shutter_limit = 10000;  // 1 ms in 100 ns units.
+    int shutter_min = 1;
+    int shutter_max = shutter_limit;
 
     std::array<uint8_t, histogram_size> histogram;
-    void viz(const uint8_t* const raw_buf) {
+    void viz(const uint8_t* const raw_buf, int capture_rows) {
         std::array<int, 256> reds;
         std::array<int, 256> greens;
         std::array<int, 256> blues;
@@ -197,19 +196,22 @@ class NectarCapturer {
         }
     }
 
-    void capture_loop(INectaCamera& cam) {
+    void capture_loop(INectaCamera& cam, int applied_shutter) {
+        int capture_rows = 0;
+        int last_analog_gain = -1;
+        int last_cds_gain = -1;
         last_capture_ts = std::chrono::steady_clock::now();
         last_preview_ts =
             std::chrono::steady_clock::now() - std::chrono::milliseconds(33);
         auto last_cam_acq_check = std::chrono::steady_clock::now();
         while (capture_running.load()) {
-            int current_shutter = shutterspeed.load();
             if (!save.load()) {
+                int requested_shutter = shutterspeed.load();
                 const int current_gain = analog_gain.load();
                 const int current_cds = cds_gain.load();
                 if (current_gain != last_analog_gain ||
                     current_cds != last_cds_gain ||
-                    current_shutter != last_shutterspeed) {
+                    requested_shutter != applied_shutter) {
                     std::lock_guard<std::mutex> lock(cam_mtx);
                     if (current_gain != last_analog_gain) {
                         cam.SetGain(current_gain);
@@ -219,15 +221,21 @@ class NectarCapturer {
                         cam.SetCDSGain(current_cds);
                         last_cds_gain = current_cds;
                     }
-                    if (current_shutter != last_shutterspeed) {
-                        cam.SetShutter(current_shutter);
-                        last_shutterspeed = current_shutter;
+                    if (requested_shutter != applied_shutter) {
+                        try {
+                            cam.SetShutter(requested_shutter);
+                            applied_shutter = requested_shutter;
+                        } catch (const Exception& ex) {
+                            std::cerr << "SetShutter(" << requested_shutter
+                                      << ") failed: " << ex.Message() << '\n';
+                            // Preserve any newer request made during the call.
+                            shutterspeed.compare_exchange_strong(
+                                requested_shutter, applied_shutter);
+                        }
                     }
                 }
             }
-            const double line_period_s = current_shutter * 1e-7 + 2.1e-6;
-            expected_capture_interval_ns.store(
-                static_cast<int64_t>(line_period_s * (capture_rows / 2) * 1e9));
+            const double line_period_s = applied_shutter * 1e-7 + 2.1e-6;
             const int new_rows_desired =
                 2 * std::ceil(1.0 / 30.0 / line_period_s);
 
@@ -255,6 +263,8 @@ class NectarCapturer {
                 }
             }
 
+            expected_capture_interval_ns.store(
+                static_cast<int64_t>(line_period_s * (capture_rows / 2) * 1e9));
             BufferPtr raw_image;
             {
                 std::lock_guard<std::mutex> lock(cam_mtx);
@@ -343,7 +353,7 @@ class NectarCapturer {
                         std::lock_guard<std::mutex> lock(preview_mtx);
                         std::memcpy(latest_preview.data(), raw_image.Body(),
                                     needed);
-                        preview_ready = true;
+                        preview_rows = capture_rows;
                         last_preview_ts = now;
                         request_preview.store(false);
                     }
@@ -355,8 +365,17 @@ class NectarCapturer {
    public:
     void start_capture_thread(INectaCamera& cam) {
         if (capture_running.load()) return;
+        // Query the active video mode before the worker takes over the camera.
+        shutter_min = cam.GetFeatureMin(Feature::Shutter);
+        const int camera_max = cam.GetFeatureMax(Feature::Shutter);
+        shutter_max = std::clamp(shutter_limit, shutter_min, camera_max);
+        shutterspeed.store(
+            std::clamp(shutterspeed.load(), shutter_min, shutter_max));
+        const int applied_shutter = cam.GetShutter();
         capture_running.store(true);
-        capture_thread = std::thread([this, &cam]() { capture_loop(cam); });
+        capture_thread = std::thread([this, &cam, applied_shutter]() {
+            capture_loop(cam, applied_shutter);
+        });
     }
 
     void stop_capture_thread() {
@@ -391,20 +410,28 @@ class NectarCapturer {
 
     void draw_zoom_slider() { preview.draw_zoom_slider(); }
 
+    void draw_shutter_slider() {
+        int shutter = shutterspeed.load();
+        if (nectar::draw_thick_slider_int("Shutter (x 100 ns)", &shutter,
+                                          shutter_min, shutter_max)) {
+            shutterspeed.store(shutter);
+        }
+    }
+
     void draw_preview() {
         const auto t0 = std::chrono::steady_clock::now();
         request_preview.store(true);
-        bool have_preview = false;
+        int capture_rows;
         {
             std::lock_guard<std::mutex> lock(preview_mtx);
-            if (preview_ready) {
-                viz(latest_preview.data());
-                have_preview = true;
+            capture_rows = preview_rows;
+            if (capture_rows > 0) {
+                viz(latest_preview.data(), capture_rows);
             }
         }
 
         const auto t1 = std::chrono::steady_clock::now();
-        if (have_preview) {
+        if (capture_rows > 0) {
             nectar::upload_rgb_texture(rgb_texture, rgb_image.data(),
                                        preview_cols, capture_rows / 2);
             preview.draw_images(rgb_texture, capture_rows / 2);
@@ -466,23 +493,26 @@ void __stdcall on_frame_lost(IVideoSource& source) {
     }
 }
 
-bool connect_camera(INectaCamera& cam, CameraStatus& status) {
+void disconnect_camera(INectaCamera& cam, CameraStatus& status);
+
+void connect_camera(INectaCamera& cam, CameraStatus& status, NectarCapturer& nc) {
     try {
         Array<String> cam_list = cam.GetCameraList();
         if (cam_list.Size() == 0) {
             status.connected = false;
             status.last_error = "No AlkUSB3 camera detected";
-            return false;
+            return;
         }
 
         if (cam.IsOwnedByAnotherProcess(0)) {
             status.connected = false;
             status.last_error = "Camera is owned by another process";
-            return false;
+            return;
         }
 
         cam.SetCamera(0);
         cam.Init();
+        status.connected = true;
 
         cam.SetUseBulkEndPoint(false);
         cam.SetADCResolution(12);
@@ -497,22 +527,20 @@ bool connect_camera(INectaCamera& cam, CameraStatus& status) {
             g_frame_lost_counter->store(0);
         }
 
-        status.connected = true;
         status.last_error.clear();
         status.usb_speed =
             cam.GetSuperSpeed() ? "5000 Mb/s (USB 3.x)" : "480 Mb/s (USB 2.0)";
         status.name = cam.GetName();
         status.serial = cam.GetSerialNumber();
-        return true;
+        nc.start_capture_thread(cam);
     } catch (const Exception& ex) {
-        status.connected = false;
+        disconnect_camera(cam, status);
         status.last_error =
             std::string("Connect failed: ") + ex.Name() + " " + ex.Message();
     } catch (...) {
-        status.connected = false;
+        disconnect_camera(cam, status);
         status.last_error = "Connect failed: unknown error";
     }
-    return false;
 }
 
 void disconnect_camera(INectaCamera& cam, CameraStatus& status) {
@@ -758,11 +786,7 @@ int main(int argc, char* argv[]) {
             if (now - cam_status.last_poll >= poll_interval) {
                 cam_status.last_poll = now;
                 if (!cam_status.connected) {
-                    if (connect_camera(cam, cam_status)) {
-                        if (!nc.is_capture_running()) {
-                            nc.start_capture_thread(cam);
-                        }
-                    }
+                    connect_camera(cam, cam_status, nc);
                 }
             }
             const ImVec2 save_button_size(220.0f,
@@ -823,7 +847,6 @@ int main(int argc, char* argv[]) {
                 ImGui::SameLine(0.0f, 24.0f);
                 ImGui::BeginGroup();
                 int analog_gain = nc.analog_gain.load();
-                int shutter = nc.shutterspeed.load();
                 if (nectar::draw_thick_slider_int_width(
                         "Analog gain", &analog_gain, 0, 20, slider_width)) {
                     nc.analog_gain.store(analog_gain);
@@ -831,10 +854,7 @@ int main(int argc, char* argv[]) {
                 ImGui::EndGroup();
                 ImGui::SameLine(0.0f, 24.0f);
                 ImGui::BeginGroup();
-                if (nectar::draw_thick_slider_int("Shutter (x 100 ns)",
-                                                  &shutter, 0, 10000)) {
-                    nc.shutterspeed.store(shutter);
-                }
+                nc.draw_shutter_slider();
                 ImGui::EndGroup();
                 nc.draw_zoom_slider();
             } else {
@@ -859,10 +879,12 @@ int main(int argc, char* argv[]) {
                           << std::endl
                           << ex.Message() << std::endl;
                 ImGui::Text("Exception %s %s", ex.Name(), ex.Message());
+                nc.stop_capture_thread();
                 disconnect_camera(cam, cam_status);
                 nc.stop_saving();
             } catch (...) {
                 std::cerr << "Unhandled exception" << std::endl;
+                nc.stop_capture_thread();
                 disconnect_camera(cam, cam_status);
                 nc.stop_saving();
             }
