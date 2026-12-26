@@ -41,7 +41,7 @@ from PIL import Image, ImageDraw, ImageFont
 from scipy.optimize import least_squares
 
 from image_processing import apply_color_transform, auto_tone_map_to_uint8
-from preview import (
+from postprocess import (
     bayer_channel_frame_geometry,
     parse_capture_datetime,
     parse_exposure_time,

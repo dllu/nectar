@@ -255,7 +255,7 @@ struct ReviewController::Impl {
     void open_capture(const CaptureEntry& entry) {
         selected_capture_path = entry.path.string();
         selected_capture_name = entry.name;
-        // Match the mounting change documented in python/preview.py.
+        // Match the mounting change documented in python/postprocess.py.
         // Undated captures use the current live camera orientation.
         std::tm captured_at{};
         std::istringstream timestamp(entry.name);

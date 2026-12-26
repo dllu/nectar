@@ -17,7 +17,7 @@ Some simple programs for capturing images from Alkeria Necta line scan camera.
 
 ## Previewing slow subjects
 
-Run `python/preview.py` as usual. The preview probes the displacement between
+Run `python/postprocess.py` as usual. The preview probes the displacement between
 the two green planes at powers-of-two column strides and uses the selected
 scale for motion detection, speed correlation, and skew estimation. If there
 are too few supported measurements, it doubles the stride and tries again.
@@ -61,7 +61,7 @@ pre-2026 captures and unchecked for 2026-and-later captures so both camera
 mounting eras appear upright. The default output is `speed_constraints.json`
 in the capture directory; an existing file is loaded when the tool starts.
 
-`preview.py` loads that file automatically. Circle and equal-width annotations
+`postprocess.py` loads that file automatically. Circle and equal-width annotations
 refine the correlation-derived speed spline without changing its direction,
 using a fixed, uniformly spaced spline basis. Each equal-width group has a
 jointly fitted common output width. The default dimension uncertainty is 2.5 displayed
@@ -122,7 +122,7 @@ top. Full-resolution JPEGs and DNGs are numbered from left to right so they
 can be concatenated horizontally in filename order.
 
 Each capture is rendered into a temporary staging directory. Only after the
-complete DNG/JPEG set and stack preview succeed does `preview.py` replace that
+complete DNG/JPEG set and stack preview succeed does `postprocess.py` replace that
 capture's prior outputs, including chunks that no longer exist. Existing
 Darktable `.dng.xmp` sidecars are carried forward by `NECTA` chunk number and
 renamed for the new DNG hash; if several sidecars exist for one chunk, the most
@@ -185,7 +185,7 @@ one Bayer column spans about six output pixels. The filter can soften faint
 detail at other gains or sampling rates, so it is off by default.
 
 ```sh
-uv run python python/preview.py 2026-12-19-08-13-36 \
+uv run python python/postprocess.py 2026-12-19-08-13-36 \
   --justify --justify-padding original --low-light
 ```
 
@@ -233,7 +233,7 @@ To reproduce the four-row layout from the Nectar repository, run
 
 ```sh
 capture=/mnt/dataz/pictures/linescan/2026-11-22-17-17-19
-uv run python python/preview.py "$capture" \
+uv run python python/postprocess.py "$capture" \
   --speed-constraints-file "$capture/four-row-print/speed_constraints.json" \
   --justify --justify-padding original --output-dir "$capture/four-row-print-color"
 ```
@@ -255,7 +255,7 @@ reconstruction, so it affects the linear DNGs and both JPEG sizes. Pass
 
 The Necta used here has a narrow band of alternating offsets at native
 sensor rows 2586–2633 (zero-based). Several offsets reverse sign at high
-gain. During the raw scan, `preview.py` checks the vertical differences in
+gain. During the raw scan, `postprocess.py` checks the vertical differences in
 each Bayer plane against three measured patterns. It skips correction when
 none matches. Smooth patches in the capture refine the matched offsets.
 
@@ -269,7 +269,7 @@ both JPEG sizes. Use `--no-row-calibration` to disable it independently of
 
 ## Camera vibration compensation
 
-`preview.py` corrects pitch vibration by default. It tracks stationary ground
+`postprocess.py` corrects pitch vibration by default. It tracks stationary ground
 in the bottom 128 sensor rows of the upright image using normalized vertical
 cross-correlation on one raw green plane. The fit removes a slow baseline
 (Gaussian sigma of 256 capture-time columns) and tapers the correction to zero
