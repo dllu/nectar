@@ -24,15 +24,13 @@ PostprocessJob::~PostprocessJob() {
     }
 }
 
-void PostprocessJob::start(const std::filesystem::path& capture, Layout layout,
-                           bool low_light) {
+void PostprocessJob::start(const std::filesystem::path& capture, Layout layout) {
     if (running()) return;
     capture_ = capture.filename();
     failed_ = true;
     line_.clear();
     std::vector<std::string> args{NECTAR_POSTPROCESS, "--profile", "--output-dir",
                                   capture.parent_path() / "raw"};
-    if (low_light) args.emplace_back("--low-light");
     if (layout == Layout::Pad) args.emplace_back("--pad-output-to-equal-widths");
     if (layout == Layout::Justify) {
         args.insert(args.end(), {"--justify", "--justify-padding", "original"});

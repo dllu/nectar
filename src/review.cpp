@@ -127,7 +127,6 @@ struct ReviewController::Impl {
         if (!job.running() && !bin_files.empty()) {
             ImGui::SameLine(0, 24);
             if (ImGui::Button("Postprocess", size)) {
-                low_light = false;
                 layout = Layout::Automatic;
                 std::error_code ec;
                 annotated = fs::is_regular_file(fs::path(selected_capture_path) /
@@ -162,12 +161,11 @@ struct ReviewController::Impl {
         } else {
             ImGui::TextUnformatted("Automatic motion detection and row layout");
         }
-        draw_large_checkbox_inline("Low light", &low_light);
         ImGui::Separator();
         if (ImGui::Button("Back", size)) ImGui::CloseCurrentPopup();
         ImGui::SameLine();
         if (ImGui::Button("Start", size)) {
-            job.start(selected_capture_path, layout, low_light);
+            job.start(selected_capture_path, layout);
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
@@ -373,7 +371,6 @@ struct ReviewController::Impl {
 
     PostprocessJob job;
     PostprocessJob::Layout layout = PostprocessJob::Layout::Automatic;
-    bool low_light = false;
     bool annotated = false;
     CapturePreviewer previewer;
 };

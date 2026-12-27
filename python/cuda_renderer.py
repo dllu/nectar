@@ -171,13 +171,15 @@ class CudaRenderer:
             yield chunk, dest
             del out, dest
 
-    def display(self, camera, balance, p2, p98, *, neutral_reference, low_light):
+    def display(self, camera, balance, profile, *, neutral_reference):
         """Develop the oriented DNG samples without altering the linear image."""
         opts = dict(
             balance=floats(balance), matrix=floats(COLOR_CORRECTION),
             gaussian1=floats(cv2.getGaussianKernel(9, 1)[4:]),
             gaussian2=floats(cv2.getGaussianKernel(17, 2)[8:]),
-            black=p2, range=max(p98 - p2, 1), low_light=low_light,
+            black=profile.black, range=max(profile.white - profile.black, 1),
+            shot=floats(profile.shot), read_variance=floats(profile.read_variance),
+            shoulder=profile.shoulder,
             correct_neutral=neutral_reference is not None,
         )
         if neutral_reference is not None:
@@ -187,7 +189,7 @@ class CudaRenderer:
                         threshold=ref.shadow_chroma_threshold, anchor=anchor, end=end)
         # Radius 8 for sharpening plus both 21x7 Wiener passes. Limit
         # contiguous device allocations even on the widest print rows.
-        halo_y, halo_x = (14, 28) if low_light else (8, 8)
+        halo_y, halo_x = 14, 28
         bgr = np.empty(camera.shape, np.uint8)
         for y in range(0, len(camera), self.DISPLAY_ROWS):
             end = min(y + self.DISPLAY_ROWS, len(camera))

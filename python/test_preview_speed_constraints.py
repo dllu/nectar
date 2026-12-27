@@ -898,7 +898,7 @@ class PreviewSpeedConstraintsTest(unittest.TestCase):
                     "estimate_white_balance",
                     return_value=np.ones(3, dtype=np.float32),
                 ),
-                patch.object(preview, "autoexposure", return_value=(0.0, 1.0)),
+                patch.object(preview, "autoexposure", return_value=preview.DisplayProfile(0.0, 1.0)),
                 patch.object(
                     preview,
                     "build_structure_mask",

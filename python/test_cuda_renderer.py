@@ -124,10 +124,11 @@ class CudaRendererTest(unittest.TestCase):
             [800, 1000, 100], [0.8, 1, 1.1], shadow_fade_end=4000,
             shadow_chroma_threshold=2000,
         )
-        for low_light, ref in ((False, None), (True, None), (True, neutral)):
-            kwargs = dict(neutral_reference=ref, low_light=low_light)
-            expected = self.renderer().display(camera, balance, 100, 15000, **kwargs)
-            got = gpu.display(camera, balance, 100, 15000, **kwargs)
+        profile = p.DisplayProfile(100, 15000, (6, 3, 5), (4900, 4761, 3844), 0.22)
+        for ref in (None, neutral):
+            kwargs = dict(neutral_reference=ref)
+            expected = self.renderer().display(camera, balance, profile, **kwargs)
+            got = gpu.display(camera, balance, profile, **kwargs)
             delta = np.abs(got.astype(int) - expected)
             self.assertLessEqual(delta.max(), 1)
             self.assertLess(delta.mean(), 0.001)

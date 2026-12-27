@@ -9,6 +9,7 @@ import tifffile
 
 import preview
 from cuda_fixtures import constant_rgb, renderer, sample_rgb
+from display_profile import DisplayProfile
 from image_processing import CAMERA_D65_NEUTRAL, NeutralReference, compensate_shadow_chroma, fuse_aligned_greens
 
 
@@ -18,46 +19,46 @@ def render_row(*args, **kwargs):
 
 
 class PreviewColorTest(unittest.TestCase):
-    def test_low_light_smooths_grain_but_preserves_a_narrow_edge(self):
+    def test_adaptive_display_smooths_grain_but_preserves_a_narrow_edge(self):
         rng = np.random.default_rng(19)
         # The dewarped sensor noise is correlated across several columns.
         raw = np.repeat(rng.normal(2100, 110, (135, 50, 3)), 6, axis=1)
         raw[:, 145:149] += 8000
         raw = raw.astype(np.uint16)
         gpu = renderer()
-        def render(low_light):
-            return gpu.display(raw, np.ones(3), 0, 14000, neutral_reference=None,
-                               low_light=low_light)[:, :, 1].astype(float)
-        regular, filtered = render(False), render(True)
+        def render(variance):
+            profile = DisplayProfile(0, 14000, read_variance=(variance,) * 3)
+            return gpu.display(raw, np.ones(3), profile, neutral_reference=None)[:, :, 1].astype(float)
+        regular, filtered = render(0), render(110**2)
         self.assertLess(filtered[:, 30:120].std(), 0.6 * regular[:, 30:120].std())
         self.assertLess(abs(filtered[:, 30:120].mean() - regular[:, 30:120].mean()), 1)
         self.assertGreater(filtered[:, 145:149].mean(), 200)
         self.assertLess(filtered[:, 144].mean(), 130)
 
-    def test_low_light_has_no_strip_seams_or_input_changes(self):
+    def test_adaptive_display_has_no_strip_seams_or_input_changes(self):
         rng = np.random.default_rng(27)
         raw = rng.normal(1800, 115, (155, 80, 3)).astype(np.uint16)
         raw[60:69, 30:50] = 8000
         original = raw.copy()
         gpu = renderer()
         def render():
-            return gpu.display(raw, np.ones(3), 0, 20000, neutral_reference=None,
-                               low_light=True)
+            profile = DisplayProfile(0, 20000, shot=(5, 3, 6), read_variance=(5000,) * 3)
+            return gpu.display(raw, np.ones(3), profile, neutral_reference=None)
         result = render()
         np.testing.assert_array_equal(raw, original)
         gpu.DISPLAY_ROWS = len(raw)
         np.testing.assert_array_equal(result, render())
 
-    def test_low_light_preserves_dng_and_separates_bright_reflections(self):
+    def test_adaptive_display_preserves_dng_and_separates_bright_reflections(self):
         levels = np.array([0, 4000, 10000, 13000, 16000], np.uint16)
         raw = np.broadcast_to(np.repeat(levels, 64)[None, :, None], (32, 320, 3))
         with TemporaryDirectory() as root:
             directory = Path(root)
             small = render_row(
                 raw, output_dir=directory, name_prefix="dim", white_balance=np.ones(3),
-                p2=0, p98=10000, capture_dir=directory,
+                display=DisplayProfile(0, 10000, shoulder=0.22), capture_dir=directory,
                 cuda=renderer(), jpeg_exif=preview.build_jpeg_exif(None, None),
-                flip_output_180=False, low_light=True,
+                flip_output_180=False,
             )
             np.testing.assert_array_equal(tifffile.imread(next(directory.glob("*.dng"))), raw)
             values = small[0, 16::32, 1]
@@ -147,7 +148,7 @@ class PreviewColorTest(unittest.TestCase):
                 prefix = f"recovered-{flip}"
                 bgr = render_row(
                     constant_rgb(camera, profile, np.ones(3)), output_dir=Path(root), name_prefix=prefix,
-                    white_balance=np.ones(3, np.float32), p2=0, p98=10000,
+                    white_balance=np.ones(3, np.float32), display=DisplayProfile(0, 10000),
                     capture_dir=Path(root), cuda=renderer(), jpeg_exif=preview.build_jpeg_exif(None, None),
                     flip_output_180=flip,
                 )
@@ -169,8 +170,8 @@ class PreviewColorTest(unittest.TestCase):
             path = Path(root)
             small = render_row(
                 constant_rgb(camera, profile, [1, 1, 1.25]), output_dir=path, name_prefix="recovered", white_balance=wb,
-                p2=0, p98=6000, capture_dir=path, cuda=renderer(), jpeg_exif=exif,
-                flip_output_180=False, low_light=True,
+                display=DisplayProfile(0, 6000, shot=(6, 3, 5)), capture_dir=path, cuda=renderer(), jpeg_exif=exif,
+                flip_output_180=False,
             )
             dng = next(path.glob("*.dng"))
             stored = tifffile.imread(dng)
@@ -181,7 +182,7 @@ class PreviewColorTest(unittest.TestCase):
             self.assertGreater(stored[0, 0, 2], 170)
             self.assertLess(stored[0, 0, 2], 1440)
             rgb = renderer().display(
-                stored, wb, 0, 6000, neutral_reference=None, low_light=True
+                stored, wb, DisplayProfile(0, 6000, shot=(6, 3, 5)), neutral_reference=None
             )
             preview.write_jpeg(path / "check.jpg", rgb, exif)
             self.assertEqual(dng.with_suffix(".jpg").read_bytes(), (path / "check.jpg").read_bytes())
@@ -207,7 +208,7 @@ class PreviewColorTest(unittest.TestCase):
                         np.linspace(3, 59, 5), np.ones(5), np.ones(5),
                     )),
                     patch.object(preview, "estimate_skew_hough", return_value=0.0),
-                    patch.object(preview, "autoexposure", return_value=(0, 5000)),
+                    patch.object(preview, "autoexposure", return_value=DisplayProfile(0, 5000)),
                 ):
                     preview.process_preview(
                         capture, output_dir=out, vibration_compensation=False, show_progress=False,
@@ -229,7 +230,7 @@ class PreviewColorTest(unittest.TestCase):
             # shadow correction. The JPEG must include it exactly once.
             ref = preview.capture_neutral_reference(capture)
             bgr = renderer().display(
-                pixels, 1 / ref.neutral, 0, 5000, neutral_reference=ref, low_light=False,
+                pixels, 1 / ref.neutral, DisplayProfile(0, 5000), neutral_reference=ref,
             )
             expected = Path(root) / "expected.jpg"
             preview.write_jpeg(expected, bgr, preview.build_jpeg_exif(None, None))
@@ -392,8 +393,8 @@ class PreviewColorTest(unittest.TestCase):
         # Constant columns within each band avoid the unsharp-mask edges.
         raw = np.broadcast_to(np.repeat(levels, 24)[None, :, None], (135, 96, 3)).copy()
         bgr = renderer().display(
-            np.uint16(np.rint(raw * 60000)), np.ones(3), 0, 60000,
-            neutral_reference=None, low_light=False,
+            np.uint16(np.rint(raw * 60000)), np.ones(3), DisplayProfile(0, 60000),
+            neutral_reference=None,
         )
         for y in (0, 63, 64, 128):
             np.testing.assert_allclose(bgr[y, 12::24, 1], [0, 10, 118, 255], atol=1)
@@ -409,14 +410,14 @@ class PreviewColorTest(unittest.TestCase):
                 prefix = f"frame-{flip}"
                 small = render_row(
                     raw, output_dir=directory, name_prefix=prefix, white_balance=wb,
-                    p2=0, p98=50000, capture_dir=directory, cuda=renderer(), jpeg_exif=exif,
+                    display=DisplayProfile(0, 50000), capture_dir=directory, cuda=renderer(), jpeg_exif=exif,
                     flip_output_180=flip,
                 )
                 dng = next(directory.glob(f"{prefix}*.dng"))
                 camera = tifffile.imread(dng)
                 expected = raw[:, ::-1] if flip else raw[::-1]
                 np.testing.assert_array_equal(camera, np.clip(expected, 0, 65535).astype("uint16"))
-                bgr = renderer().display(camera, wb, 0, 50000, neutral_reference=None, low_light=False)
+                bgr = renderer().display(camera, wb, DisplayProfile(0, 50000), neutral_reference=None)
                 other = directory / "from-dng.jpg"
                 preview.write_jpeg(other, bgr, exif)
                 self.assertEqual(dng.with_suffix(".jpg").read_bytes(), other.read_bytes())

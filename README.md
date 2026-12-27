@@ -102,7 +102,7 @@ From the repository on a machine with the CUDA build installed, run
 build/cuda/nectar-postprocess 2026-12-20-08-14-29 --justify --justify-padding original
 build/cuda/nectar-postprocess 2026-12-20-07-00-27 --pad-output-to-equal-widths
 build/cuda/nectar-postprocess 2026-12-20-08-27-49 --pad-output-to-equal-widths
-build/cuda/nectar-postprocess 2026-12-19-08-13-36 --justify --justify-padding original --low-light
+build/cuda/nectar-postprocess 2026-12-19-08-13-36 --justify --justify-padding original
 ```
 
 The launcher runs `python/postprocess.py` using the interpreter selected at
@@ -114,7 +114,7 @@ subdirectory of that root. Use `--output-dir` to keep a separate copy.
 #### Processing from the touchscreen
 
 Open **Review captures**, tap **View** beside a capture, then **Postprocess**.
-Choose **Low light** for the additional JPEG noise filter. When a capture has
+JPEG processing adjusts to the measured noise and highlights. When a capture has
 `speed_constraints.json`, **As annotated** uses its existing cuts. **Pad ends**
 fills the short outer rows. **Justify rows** adjusts the interior sampling
 grid and extends the ends with original background where available. Use
@@ -136,7 +136,7 @@ The native renderer reads Raw16 tiles, subtracts measured dark offsets,
 applies flat-field, column and row corrections, compensates pitch and skew,
 integrates the moving aperture, and fuses the aligned green taps. It recovers
 legacy clipped shadows before quantizing linear camera RGB. A second pass
-handles optional low-light denoising, color, sharpening and sRGB encoding
+handles adaptive noise reduction, color, sharpening and sRGB encoding
 for JPEGs. Neighboring samples extend across tile boundaries. Python still
 coordinates the job, estimates calibration and motion models, fits splines
 and annotations with SciPy, and handles metadata, encoding and file replacement.
@@ -325,8 +325,8 @@ it in a raw developer leaves the stored samples intact. The exporter does
 not apply white balance, a tone curve or display sharpening to the DNG.
 The D65 color matrix includes the sensor's
 unequal daylight response, while the forward matrix takes white-balanced
-camera RGB to D50 XYZ. To make the JPEG, the exporter takes the DNG's 16-bit
-samples, applies any explicit color reference, white balance, and
+camera RGB to D50 XYZ. To make the JPEG, the exporter denoises the DNG's
+16-bit samples, applies any explicit color reference, white balance, and
 camera profile, then sharpens, scales the exposure, and encodes sRGB. The
 individual JPEGs and stack retain full-resolution chroma (4:4:4, quality 99).
 To derive the nominal profile,
@@ -363,17 +363,31 @@ linear DNG and used for both JPEG sizes. Use `--no-auto-shadow` to disable
 automatic recovery in all three outputs. An explicit color reference takes
 precedence and retains its JPEG-only correction and DNG white balance metadata.
 
-For grainy captures, `--low-light` applies an adaptive noise filter before
-color correction and softens the transition to white above 75% of the linear
-display range. This affects the full-size and stacked JPEGs only. The noise
-estimate was tuned on the December 19 CR400AF-AZ at analog gain 20, where
-one Bayer column spans about six output pixels. The filter can soften faint
-detail at other gains or sampling rates, so it is off by default.
+### Automatic JPEG development
 
-```sh
-uv run python python/postprocess.py 2026-12-19-08-13-36 \
-  --justify --justify-padding original --low-light
-```
+All captures use the same processing steps. The exposure pass samples up
+to 48 evenly spaced frames, using small squares of neighboring sites of the
+same Bayer phase. Differences between the two diagonals cancel smooth
+brightness gradients and additive offsets shared by rows or columns.
+The median absolute difference at several brightness levels estimates
+how the noise variance changes with signal. A matching lens-cap profile
+supplies the read noise when available.
+
+One noise estimate covers the entire train. The processor accounts for
+green fusion and the typical resampling aperture, then adjusts smoothing
+locally. It compares measured noise with the variation in each 21 by 7
+window and estimates how visible the grain will be after white balance and
+exposure. It applies less smoothing at sharp edges and in clean areas.
+The model is approximate, particularly where channels clipped or where
+very little of the image has a smooth surface.
+
+The 98th and 99.9th percentiles determine how gradually highlights approach
+white. The transition widens when there is more detail above the nominal
+white point. Both the full-size and stacked JPEGs use these adjustments.
+The linear DNG keeps its original reconstruction. Older commands containing
+`--low-light` continue to work and get the same automatic processing.
+
+### Explicit neutral reference
 
 An explicit neutral reference overrides automatic shadow compensation. If spot-balancing
 a white surface leaves a darker neutral surface tinted, place
@@ -451,7 +465,7 @@ offset clipped a sample to black, the renderer estimates it from the nearest
 usable rows of the same Bayer phase in that column. Fine detail lost to
 clipping cannot be recovered exactly. The correction affects linear DNGs and
 both JPEG sizes. Use `--no-row-calibration` to disable it independently of
-`--jitter` and `--low-light`.
+`--jitter` and JPEG noise reduction.
 
 ## Camera vibration compensation
 

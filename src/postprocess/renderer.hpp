@@ -36,7 +36,9 @@ struct Display {
     const uint16_t* rgb;
     float balance[3], matrix[9], black, range;
     float gaussian1[5], gaussian2[9];
-    bool low_light, correct_neutral;
+    // Linear-camera variance = read_variance + shot * level.
+    float shot[3], read_variance[3], shoulder;
+    bool correct_neutral;
     float neutral[3], lift[3], threshold, anchor, end;
 };
 

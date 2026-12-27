@@ -9,47 +9,59 @@ __device__ int mirror(int i, int n) {
     return i;
 }
 
-// Two separable 21x7 box filters. Keep sums in double until normalization:
-// the shot noise variance can be tiny next to the squared highlight level.
+// Each block filters a strip of interleaved RGB. Keep the vertical sums in
+// shared memory so both 21x7 box filters need just one kernel launch each.
+constexpr int span = 192;
+constexpr int halo = 10 * 3;
 template <bool second>
-__global__ void horizontal(Display d, const float2* weights, double2* sums) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 3 * d.height * d.width) return;
-    int x = (i / 3) % d.width;
-    double2 s{};
-    for (int offset = -10; offset <= 10; ++offset) {
-        int j = i + 3 * (mirror(x + offset, d.width) - x);
-        if (second) {
-            s.x += weights[j].x;
-            s.y += weights[j].y;
-        } else {
-            float v = d.rgb[j];
-            s.x += v;
-            s.y += v * v;
-        }
-    }
-    sums[i] = s;
-}
-
-template <bool second>
-__global__ void vertical(Display d, const double2* sums, float2* weights, float* denoised) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void wiener(Display d, float2* weights, float* denoised) {
+    __shared__ float2 band[span + 2 * halo];
     int stride = d.width * 3;
-    if (i >= d.height * stride) return;
-    int y = i / stride;
-    double2 s{};
-    for (int offset = -3; offset <= 3; ++offset) {
-        auto v = sums[i + stride * (mirror(y + offset, d.height) - y)];
+    int y = blockIdx.y, base = blockIdx.x * span;
+    for (int k = threadIdx.x; k < span + 2 * halo; k += span) {
+        int x = 3 * mirror((base + k) / 3 - 10, d.width) + k % 3;
+        float2 s{};
+#pragma unroll
+        for (int dy = -3; dy <= 3; ++dy) {
+            int j = mirror(y + dy, d.height) * stride + x;
+            if (second) {
+                s.x += weights[j].x;
+                s.y += weights[j].y;
+            } else {
+                float v = d.rgb[j];
+                s.x += v;
+                s.y = fmaf(v, v, s.y);
+            }
+        }
+        band[k] = s;
+    }
+    __syncthreads();
+    int x = base + threadIdx.x;
+    if (x >= stride) return;
+    float2 s{};
+#pragma unroll
+    for (int k = 0; k <= 2 * halo; k += 3) {
+        auto v = band[threadIdx.x + k];
         s.x += v.x;
         s.y += v.y;
     }
-    float a = float(s.x / 147), b = float(s.y / 147);
+    float a = s.x / 147, b = s.y / 147;
+    int i = y * stride + x;
     if (second) {
-        denoised[i] = d.rgb[i] + a - d.rgb[i] * b;
+        // Average the predictions of all windows containing this pixel.
+        denoised[i] = fmaf(-float(d.rgb[i]), b, d.rgb[i] + a);
     } else {
-        constexpr float shot[] = {6, 3, 5}, read[] = {4900, 4761, 3844};
-        float noise = a * shot[i % 3] + read[i % 3];
-        float weight = fminf(noise / fmaxf(b - a * a, 1), 0.88f);
+        int c = x % 3;
+        float variance = fmaxf(fmaf(-a, a, b), 0);
+        float noise = d.read_variance[c] + a * d.shot[c];
+        // Approximate sRGB with a square root for noise visibility only.
+        // Convert 1.25 display codes of tolerance back to camera variance
+        // using the local derivative, limiting the gain in the sRGB toe.
+        float white = d.range / d.balance[c];
+        float level = fmaxf(a - d.black / d.balance[c], 0.00313f * white);
+        constexpr float tolerance = 2 * 1.25f / 255;
+        float floor = tolerance * tolerance * level * white;
+        float weight = fminf(0.88f, noise / fmaxf(fmaxf(variance, noise) + floor, 1));
         weights[i] = make_float2(weight * a, weight);
     }
 }
@@ -58,7 +70,7 @@ __global__ void color(Display d, float* pixels) {
     int i = (blockIdx.x * blockDim.x + threadIdx.x) * 3;
     if (i >= 3 * d.width * d.height) return;
     float v[3];
-    for (int c = 0; c < 3; ++c) v[c] = d.low_light ? pixels[i + c] : d.rgb[i + c];
+    for (int c = 0; c < 3; ++c) v[c] = pixels[i + c];
     if (d.correct_neutral) {
         float level = 0, peak = 0, total = 0, max_lift = 0;
         for (int c = 0; c < 3; ++c) level = fmaxf(level, v[c] / d.neutral[c]);
@@ -112,7 +124,9 @@ __global__ void encode(Display d, const float* rgb, const float2* tmp, uint8_t* 
     if (i >= 3 * d.width * d.height) return;
     auto blurs = blur<true>(d, nullptr, tmp, i);
     float v = (rgb[i] * 1.4f - (blurs.x + blurs.y) * 0.2f - d.black) / d.range;
-    if (d.low_light && v > 0.75f) v = 1 - 0.25f * expf(-4 * (v - 0.75f));
+    float knee = 1 - d.shoulder;
+    if (v > knee && d.shoulder > 0)
+        v = 1 - d.shoulder * expf((knee - v) / d.shoulder);
     v = saturate(v);
     float encoded = v <= 0.0031308f ? 12.92f * v : 1.055f * powf(v, 1 / 2.4f) - 0.055f;
     bgr[i + 2 - 2 * (i % 3)] = uint8_t(__float2int_rn(255 * encoded));
@@ -130,13 +144,9 @@ void Renderer::display(const Display& strip, uint8_t* bgr) {
     auto rgb = w.allocate<float>(count);
     auto tmp = w.allocate<float2>(count);
     auto output = w.allocate<uint8_t>(count);
-    if (d.low_light) {
-        auto sums = w.allocate<double2>(count);
-        horizontal<false><<<blocks, n>>>(d, nullptr, sums);
-        vertical<false><<<blocks, n>>>(d, sums, tmp, nullptr);
-        horizontal<true><<<blocks, n>>>(d, tmp, sums);
-        vertical<true><<<blocks, n>>>(d, sums, nullptr, rgb);
-    }
+    dim3 grid((3 * d.width + span - 1) / span, d.height);
+    wiener<false><<<grid, span>>>(d, tmp, nullptr);
+    wiener<true><<<grid, span>>>(d, tmp, rgb);
     color<<<(pixels + n - 1) / n, n>>>(d, rgb);
     blur_rows<<<blocks, n>>>(d, rgb, tmp);
     encode<<<blocks, n>>>(d, rgb, tmp, output);

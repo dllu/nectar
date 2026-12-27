@@ -16,7 +16,7 @@ class PostprocessJob {
     PostprocessJob(const PostprocessJob&) = delete;
     PostprocessJob& operator=(const PostprocessJob&) = delete;
 
-    void start(const std::filesystem::path& capture, Layout layout, bool low_light);
+    void start(const std::filesystem::path& capture, Layout layout);
     void update(bool recording);
     void cancel();
     bool running() const { return pid_ > 0; }

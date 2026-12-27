@@ -37,6 +37,7 @@ from cuda_renderer import CudaRenderer, native_module
 import row_calibration
 from dark_calibration import dark_for_capture, read_capture_settings
 from flat_field import read_factors
+from display_profile import DisplayProfile, meter_display, noise_samples
 from image_processing import (
     CAMERA_D65_NEUTRAL,
     COLOR_CORRECTION,
@@ -3065,6 +3066,7 @@ def get_percentile(hist, bin_edges, total, percent):
 
 def autoexposure(
     selected_bins, white_balance, *, neutral_reference: NeutralReference | None = None,
+    dark_planes=None,
     show_progress: bool = True, read_frame=load_raw_frame,
 ):
     num_bins = 65536
@@ -3072,8 +3074,10 @@ def autoexposure(
     histogram = np.zeros(num_bins, dtype=np.int64)
     total_values = 0
 
-    for bin_path in progress(
-        selected_bins,
+    samples = [[], [], [], []]
+    sample_frames = set(np.linspace(0, len(selected_bins) - 1, min(len(selected_bins), 48), dtype=int))
+    for index, bin_path in progress(
+        enumerate(selected_bins),
         total=len(selected_bins),
         desc="autoexposure",
         show=show_progress,
@@ -3083,6 +3087,9 @@ def autoexposure(
             rows=4096,
             output_dtype=np.float32,
         )
+        if index in sample_frames:
+            for channel, plane in zip(samples, raw_channels(dat1_reshaped)):
+                channel.append(noise_samples(plane))
         stacked = binned_camera_rgb(dat1_reshaped)
         # A shadow-only correction retains the existing display black and white
         # points as well as the camera's established highlight white balance.
@@ -3097,7 +3104,8 @@ def autoexposure(
         total_values += rgb.size
     p2 = get_percentile(histogram, bin_edges, total_values, 2)
     p98 = get_percentile(histogram, bin_edges, total_values, 98)
-    return p2, p98
+    highlights = get_percentile(histogram, bin_edges, total_values, 99.9)
+    return meter_display(p2, p98, highlights, samples, dark_planes)
 
 
 def build_structure_mask(
@@ -5217,13 +5225,11 @@ def render_output_chunk(
     output_dir: Path,
     name_prefix: str,
     white_balance: np.ndarray,
-    p2: float,
-    p98: float,
+    display: DisplayProfile,
     capture_dir: Path,
     jpeg_exif: np.ndarray,
     flip_output_180: bool,
     neutral_reference: NeutralReference | None = None,
-    low_light: bool = False,
     cuda,
     writer: RowWriter,
 ) -> np.ndarray:
@@ -5232,8 +5238,7 @@ def render_output_chunk(
     camera = camera_rgb_u16(raw_sampled[:, ::-1] if flip_output_180 else raw_sampled[::-1])
     dng = writer.start_dng(output_dir, name_prefix, camera, white_balance, capture_dir)
     bgr = cuda.display(
-        camera, white_balance, p2, p98,
-        neutral_reference=neutral_reference, low_light=low_light,
+        camera, white_balance, display, neutral_reference=neutral_reference,
     )
     writer.start_jpeg(dng, bgr, jpeg_exif)
     return bin2to1_rgb_u8(bgr)
@@ -5275,7 +5280,6 @@ def process_preview(
     flat_field: Path | None = None,
     subtract_dark: bool = True,
     auto_shadow: bool = True,
-    low_light: bool = False,
     vibration_rows: int = DEFAULT_GROUND_ROWS,
     flip_output_180: bool | None = FLIP_OUTPUT_180,
     skew_hough_extents: tuple[float, float] = DEFAULT_SKEW_HOUGH_EXTENTS,
@@ -5510,10 +5514,15 @@ def process_preview(
     if show_progress:
         print("white balance", white_balance)
 
-    p2, p98 = autoexposure(
+    dark_planes = None
+    if dark is not None:
+        sigma = dark.sigma if factors is None else dark.sigma * factors
+        dark_planes = raw_channels(sigma.T)
+    display = autoexposure(
         selected_bins,
         white_balance,
         neutral_reference=neutral_reference,
+        dark_planes=dark_planes,
         show_progress=show_progress,
         read_frame=read_frame,
     )
@@ -5908,6 +5917,11 @@ def process_preview(
             )
 
         pad_edge = pad_original
+    display = display.resampled(widths)
+    if show_progress:
+        print("JPEG shot slopes", np.round(display.shot, 2),
+              "read sigma", np.round(np.sqrt(display.read_variance), 1),
+              f"highlight shoulder {display.shoulder:.3f}")
     phase(f"Rendering row 1 of {output_chunk_count}")
     with tempfile.TemporaryDirectory(
         dir=output_dir,
@@ -5948,13 +5962,11 @@ def process_preview(
                     output_dir=staging_dir,
                     name_prefix=name_prefix,
                     white_balance=white_balance,
-                    p2=p2,
-                    p98=p98,
+                    display=display,
                     capture_dir=g,
                     jpeg_exif=jpeg_exif,
                     flip_output_180=flip_output_180,
                     neutral_reference=neutral_reference,
-                    low_light=low_light,
                     cuda=cuda,
                 )
                 del raw_sampled
@@ -6028,11 +6040,8 @@ def _parse_args(argv=None):
         default=True,
         help="correct recognized horizontal sensor bands in DNGs and JPEGs",
     )
-    parser.add_argument(
-        "--low-light",
-        action="store_true",
-        help="reduce grain and soften highlight clipping in JPEGs (tuned for analog gain 20)",
-    )
+    # Accept old command lines. JPEG development now always meters the capture.
+    parser.add_argument("--low-light", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--auto-shadow",
         action=argparse.BooleanOptionalAction,
@@ -6199,8 +6208,6 @@ def main(argv=None):
         process_kwargs["subtract_dark"] = False
     if not args.row_calibration:
         process_kwargs["calibrate_rows"] = False
-    if args.low_light:
-        process_kwargs["low_light"] = True
     if not args.auto_shadow:
         process_kwargs["auto_shadow"] = False
     if not args.vibration_compensation:

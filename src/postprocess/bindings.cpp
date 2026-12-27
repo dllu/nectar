@@ -111,7 +111,9 @@ Array<uint8_t> display(Renderer& renderer, Array<uint16_t> camera, const py::dic
     read(opts, "gaussian2", d.gaussian2);
     d.black = opts["black"].cast<float>();
     d.range = opts["range"].cast<float>();
-    d.low_light = opts["low_light"].cast<bool>();
+    read(opts, "shot", d.shot);
+    read(opts, "read_variance", d.read_variance);
+    d.shoulder = opts["shoulder"].cast<float>();
     d.correct_neutral = opts["correct_neutral"].cast<bool>();
     if (d.correct_neutral) {
         read(opts, "neutral", d.neutral);
