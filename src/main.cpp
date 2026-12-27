@@ -22,12 +22,14 @@
 #include <iomanip>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <thread>
 #include <vector>
 
 #include "backward.hpp"
 #include "review.hpp"
+#include "temperatures.hpp"
 #include "utils.hpp"
 
 using namespace CAlkUSB3;
@@ -146,6 +148,7 @@ class NectarCapturer {
     std::atomic<bool> cancel_dark{false};
     std::mutex session_mtx;
     nectar::SensorSettings sensor;
+    std::chrono::steady_clock::time_point temperature_updated{};
     nectar::Dark active_dark;
     std::string message;
     std::string recording_dir;
@@ -156,6 +159,12 @@ class NectarCapturer {
     void notify(std::string text) {
         std::lock_guard<std::mutex> lock(session_mtx);
         message = std::move(text);
+    }
+
+    void publish_temperature(float celsius) {
+        std::lock_guard<std::mutex> lock(session_mtx);
+        sensor.temperature = celsius;
+        temperature_updated = std::chrono::steady_clock::now();
     }
 
     void calibrate(INectaCamera& cam, int rows, int gain) {
@@ -174,7 +183,8 @@ class NectarCapturer {
                 cam.SetGain(g);
                 if (cam.GetGain() != static_cast<unsigned>(g))
                     throw std::runtime_error("Gain readback failed");
-                nectar::measure_dark(cam, rows);
+                const auto dark = nectar::measure_dark(cam, rows);
+                publish_temperature(dark->settings.temperature);
             }
             if (result.empty())
                 result = sweep ? "Saved 21 dark profiles" : "Saved dark profile";
@@ -265,6 +275,7 @@ class NectarCapturer {
                 dark = nectar::find_dark(applied, taking_dark ? nullptr : dark);
                 std::lock_guard<std::mutex> lock(session_mtx);
                 sensor = applied;
+                temperature_updated = std::chrono::steady_clock::now();
                 active_dark = dark;
                 settled = false;
                 settling = 3;
@@ -291,11 +302,11 @@ class NectarCapturer {
             const auto now = std::chrono::steady_clock::now();
             if (now - last_cam_acq_check >= std::chrono::seconds(1)) {
                 try {
-                    if (!save.load()) {
-                        const float temperature = cam.GetTemperature();
-                        std::lock_guard<std::mutex> lock(session_mtx);
-                        sensor.temperature = temperature;
-                    }
+                    publish_temperature(cam.GetTemperature());
+                } catch (const Exception&) {
+                    // Expire the readout if the camera stops reporting.
+                }
+                try {
                     cam_acquired_total.store(cam.GetNumOfAcquiredFrames());
                     if (cam.GetLinePeriodAvailable()) {
                         cam_line_period.store(cam.GetLinePeriod());
@@ -365,6 +376,7 @@ class NectarCapturer {
     void start_capture_thread(INectaCamera& cam) {
         if (capture_running.load()) return;
         settled = false;
+        temperature_updated = {};
         active_dark.reset();
         message.clear();
         // Query the active video mode before the worker takes over the camera.
@@ -405,6 +417,15 @@ class NectarCapturer {
     }
 
     bool is_capture_running() const { return capture_running.load(); }
+
+    std::optional<float> camera_temperature() {
+        std::lock_guard<std::mutex> lock(session_mtx);
+        if (!is_capture_running() || !std::isfinite(sensor.temperature) ||
+            std::chrono::steady_clock::now() - temperature_updated >
+                std::chrono::seconds(3))
+            return std::nullopt;
+        return sensor.temperature;
+    }
 
     int64_t get_expected_interval_ns() const {
         return expected_capture_interval_ns.load();
@@ -501,14 +522,13 @@ class NectarCapturer {
         ImGui::SameLine(0, 18);
         ImGui::BeginGroup();
         std::lock_guard<std::mutex> lock(session_mtx);
-        ImGui::Text("Raw16   12 bit   %.1f C   Black offset %d", sensor.temperature,
-                    sensor.black);
+        ImGui::Text("Raw16   12 bit   Black offset %d", sensor.black);
         if (active_dark) {
             const auto& d = active_dark->settings;
             const bool stale = std::abs(d.temperature - sensor.temperature) > 3;
             const bool different = d.shutter != sensor.shutter;
             ImGui::TextColored((stale || different) ? ImVec4(1, .65f, .22f, 1) : ImVec4(.43f, .9f, .72f, 1),
-                               "Dark: gain %d, %.1f C, %.1f us%s", d.gain,
+                               "Dark ref: gain %d, %.1f °C, %.1f us%s", d.gain,
                                d.temperature, d.shutter / 10.0,
                                stale ? "   Recalibrate" : (different ? "   Nearest" : ""));
         } else {
@@ -727,6 +747,35 @@ struct SdlGlGui {
     }
 };
 
+// Use the gap between the toolbar buttons, or a separate line on small screens.
+static void draw_temperatures(ImFont* font, std::optional<float> camera,
+                              const nectar::JetsonTemperatures& jetson,
+                              float left, float right, float top) {
+    const char* labels[] = {"Camera", "Jetson CPU", "Jetson GPU", "SoC max"};
+    const int count = jetson.available() ? 4 : 1;
+    constexpr float spacing = 116.f;
+    const float start = right - spacing * count;
+    const bool compact = start < left + 8;
+    ImGui::SetCursorPosY(top + nectar::k_slider_track_height + 6);
+    auto* draw = ImGui::GetWindowDrawList();
+    const auto origin = ImGui::GetWindowPos();
+    for (int i = 0; i < count; ++i) {
+        const auto value = i == 0 ? camera : jetson.values[i - 1];
+        char text[24] = "--";
+        if (value) std::snprintf(text, sizeof(text), "%.1f °C", *value);
+        if (compact) {
+            if (i) ImGui::SameLine(0, 20);
+            ImGui::Text("%s  %s", labels[i], text);
+            continue;
+        }
+        const float x = origin.x + start + spacing * i;
+        const float y = origin.y + top + 10;
+        draw->AddText(ImVec2(x, y), IM_COL32(173, 190, 210, 255), labels[i]);
+        draw->AddText(font, font->FontSize, ImVec2(x, y + 20),
+                      i == 0 ? IM_COL32(117, 210, 255, 255) : IM_COL32_WHITE, text);
+    }
+}
+
 static void draw_recording_status(ImFont* font, std::chrono::seconds elapsed,
                                   int frames, uint32_t dropped) {
     const ImVec2 pos = ImGui::GetCursorScreenPos();
@@ -781,6 +830,9 @@ int main(int argc, char* argv[]) {
 
     // Build atlas
     io.Fonts->AddFontDefault();
+    ImFontConfig temperature_font_config;
+    temperature_font_config.SizePixels = 26.f;
+    ImFont* temperature_font = io.Fonts->AddFontDefault(&temperature_font_config);
     ImFontConfig recording_font_config;
     recording_font_config.SizePixels = 39.0f;
     ImFont* recording_font = io.Fonts->AddFontDefault(&recording_font_config);
@@ -801,6 +853,7 @@ int main(int argc, char* argv[]) {
     g_frame_lost_counter = &frame_lost;
 
     NectarCapturer nc;
+    nectar::JetsonTemperatures jetson;
     std::string output_dir;
     std::chrono::steady_clock::time_point recording_started;
     const auto save_toggle_debounce = std::chrono::milliseconds(500);
@@ -883,6 +936,7 @@ int main(int argc, char* argv[]) {
         ImGui::Begin("nectar", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoResize);
         const auto now = std::chrono::steady_clock::now();
+        jetson.update(now);
         if (ui_mode == UiMode::Capture) {
             if (nc.save.load() && nc.recording_failed()) nc.stop_saving();
             if (cam_status.connected && !nc.is_capture_running()) {
@@ -935,6 +989,7 @@ int main(int argc, char* argv[]) {
                     nc.shutterspeed.store(nectar::default_shutter);
                 ImGui::EndDisabled();
             }
+            const float left = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
             const ImVec2 content_max = ImGui::GetWindowContentRegionMax();
             const float right_group_width =
                 quit_button_size.x + save_button_size.x + 8.0f;
@@ -950,7 +1005,8 @@ int main(int argc, char* argv[]) {
             if (ImGui::Button("Quit", quit_button_size)) {
                 request_quit_popup = true;
             }
-            ImGui::SetCursorPosY(row_start_y + save_button_size.y + 6.0f);
+            draw_temperatures(temperature_font, nc.camera_temperature(), jetson,
+                              left, right_group_x, row_start_y);
             if (!cam_status.connected) {
                 ImGui::Text("Connect a camera to start saving.");
             }
@@ -1027,6 +1083,7 @@ int main(int argc, char* argv[]) {
                     review_controller.close_capture();
                 }
             }
+            const float left = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
             const ImVec2 content_max = ImGui::GetWindowContentRegionMax();
             const float right_x = std::max(ImGui::GetCursorPosX(),
                                            content_max.x - quit_button_size.x);
@@ -1034,7 +1091,8 @@ int main(int argc, char* argv[]) {
             if (ImGui::Button("Quit", quit_button_size)) {
                 request_quit_popup = true;
             }
-            ImGui::SetCursorPosY(row_start_y + review_button_size.y + 6.0f);
+            draw_temperatures(temperature_font, nc.camera_temperature(), jetson,
+                              left, right_x, row_start_y);
             ImGui::Separator();
             review_controller.update(now);
             if (review_controller.mode_is_listing()) {

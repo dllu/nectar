@@ -25,6 +25,12 @@ has 256 consecutive pairs of 4096-pixel lines, little-endian Raw16 with
 the 12 useful bits left aligned. Calibration and display processing leave
 these files untouched.
 
+The toolbar shows live temperatures in °C during capture, recording and
+review. **Camera** is the current NECTA reading. **Dark ref** shows the
+temperature when the selected dark was measured. The Jetson readings show
+CPU, GPU and the hottest available SoC sensor. A dash means no recent
+reading is available.
+
 1. Let the camera reach operating temperature. Select a shutter and CDS
    setting. The default is 100 µs (1000 ticks), CDS on and analog gain 10.
    The **100 us** button restores that shutter after a slider change.
