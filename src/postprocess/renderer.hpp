@@ -62,6 +62,8 @@ class Registration {
    public:
     Registration();
     ~Registration();
+    void coarse(int rows, int cols, int margin, const float* a, const float* b,
+                float floor_a, float floor_b, float threshold, double* result);
     void prepare(int rows, int cols, int margin, const float* weighted,
                  const float* global, const float* weights, const double* support,
                  const float* search);

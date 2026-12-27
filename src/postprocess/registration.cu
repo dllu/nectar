@@ -3,6 +3,7 @@
 namespace nectar {
 namespace {
 constexpr int threads = 256;
+constexpr int groups = 64;
 
 // One block per (lag, sensor band). Compact features fit in registers and
 // are reused after the first reduction to remove the displaced patch mean.
@@ -16,6 +17,50 @@ __device__ double sum(double value) {
     __syncthreads();
     for (int n = threads / 64; n; n /= 2) value += __shfl_xor_sync(0xffffffff, value, n);
     return __shfl_sync(0xffffffff, value, 0);
+}
+
+// Both inputs carry a one-column halo outside every valid lag. Only the
+// first and last row need a one-sided derivative, as in numpy.gradient.
+__global__ void gradients(const float* input, float* output, int rows, int cols, float floor) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * cols) return;
+    int y = i / cols, j = i + 2 * y + 1;
+    float dx = (input[j + 1] - input[j - 1]) * 0.5f;
+    float dy = input[j + (y + 1 < rows ? cols + 2 : 0)]
+             - input[j - (y ? cols + 2 : 0)];
+    if (y && y + 1 < rows) dy *= 0.5f;
+    float scale = sqrtf(dx * dx + dy * dy) + floor;
+    output[i] = scale > 0 ? dx / scale : 0;
+}
+
+// Fuse L1, dot product, energies and edge counts. A two-level reduction
+// keeps the result independent of the order in which blocks finish.
+__global__ void integer_scores(int count, int width, const float* a, const float* b,
+                               float threshold, double* partial) {
+    int lag = blockIdx.y;
+    // A thread visits only a short strided span. Accumulate each block
+    // and the complete profile in double precision.
+    float total[5] = {};
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += groups * threads) {
+        float u = a[i], v = b[i + (i / width) * (gridDim.y - 1) + lag];
+        total[0] -= fabsf(u - v);
+        total[1] += u * v;
+        total[2] += v * v;
+        if (lag == gridDim.y / 2) {
+            total[3] += u * u;
+            total[4] += (fabsf(u) > threshold) + (fabsf(v) > threshold);
+        }
+    }
+    for (int k = 0; k < 5; ++k) {
+        double s = k < 3 || lag == gridDim.y / 2 ? sum(total[k]) : 0;
+        if (!threadIdx.x) partial[(lag * 5 + k) * groups + blockIdx.x] = s;
+    }
+}
+
+__global__ void reduce_scores(const double* partial, double* scores) {
+    double v = threadIdx.x < groups ? partial[blockIdx.x * groups + threadIdx.x] : 0;
+    double s = sum(v);
+    if (!threadIdx.x) scores[blockIdx.x] = s;
 }
 
 // The reference forms the cubic coefficients in float32 and interpolates
@@ -76,6 +121,25 @@ __global__ void correlate(int width, int padding, int start, double fraction,
 
 Registration::Registration() : work(new Workspace) {}
 Registration::~Registration() = default;
+
+void Registration::coarse(int rows, int cols, int margin, const float* a, const float* b,
+                          float floor_a, float floor_b, float threshold, double* result) {
+    work->cursor = 0;
+    height = 0;
+    int lags = 2 * margin - 1, wide = cols + lags - 1;
+    auto first = work->upload(a, rows * (cols + 2));
+    auto second = work->upload(b, rows * (wide + 2));
+    auto dx1 = work->allocate<float>(rows * cols);
+    auto dx2 = work->allocate<float>(rows * wide);
+    auto partial = work->allocate<double>(lags * 5 * groups);
+    auto scores = work->allocate<double>(lags * 5);
+    gradients<<<(rows * cols + threads - 1) / threads, threads>>>(first, dx1, rows, cols, floor_a);
+    gradients<<<(rows * wide + threads - 1) / threads, threads>>>(second, dx2, rows, wide, floor_b);
+    integer_scores<<<dim3(groups, lags), threads>>>(rows * cols, cols, dx1, dx2, threshold, partial);
+    reduce_scores<<<lags * 5, threads>>>(partial, scores);
+    check(cudaGetLastError());
+    check(cudaMemcpy(result, scores, lags * 5 * sizeof(double), cudaMemcpyDeviceToHost));
+}
 
 void Registration::prepare(int rows, int cols, int margin, const float* weighted,
                            const float* global, const float* weights, const double* support,

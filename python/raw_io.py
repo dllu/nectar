@@ -97,6 +97,7 @@ class RawFrameStore:
         self.frames: dict[Path, bytes | memoryview] = {}
         self.used = 0
         self.full = budget == 0
+        self.loads = self.bytes_read = 0
 
     def remember(self, path: Path, raw: np.ndarray) -> None:
         if self.full or path in self.frames:
@@ -121,4 +122,8 @@ class RawFrameStore:
         payload = self.frames.get(path)
         if isinstance(payload, bytes):
             payload = lz4.block.decompress(payload)
-        return load_raw_frame(path, buffer=payload, **kwargs)
+        raw = load_raw_frame(path, buffer=payload, **kwargs)
+        if payload is None:
+            self.loads += 1
+            self.bytes_read += raw.size * RAW_DTYPE.itemsize
+        return raw

@@ -2,4 +2,4 @@
 # Use the same Python ABI and extension that CMake selected at build time.
 export PYTHONPATH="@CMAKE_BINARY_DIR@${PYTHONPATH:+:$PYTHONPATH}"
 export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-2}"
-exec "@Python_EXECUTABLE@" "@PROJECT_SOURCE_DIR@/python/postprocess.py" --backend cuda "$@"
+exec "@Python_EXECUTABLE@" "@PROJECT_SOURCE_DIR@/python/postprocess.py" "$@"

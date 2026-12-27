@@ -97,9 +97,9 @@ __global__ void sample(Tile t, const float* planes, float4* lines, float* phase)
     for (int x = max(0, base - half); x <= min(t.width - 1, base + half); ++x) {
         float dist = float(x + t.x0) - center;
         if (fabsf(dist) >= grid[2]) continue;
-        // The reference computes the numerator in float32, then divides
-        // by a float64 aperture. Preserve tiny weights near the window edge.
-        float w = float(1.0 + cos((3.14159265358979323846f * dist) / grid[2]));
+        // The angle is bounded by pi. The single-precision intrinsic keeps
+        // this per-tap calculation off the Jetson's low-throughput FP64 units.
+        float w = 1.0f + __cosf(3.14159265358979323846f * dist / float(grid[2]));
         sum += w;
         float offset = t.pitch ? t.pitch[x] : 0;
         if (t.pitch) {

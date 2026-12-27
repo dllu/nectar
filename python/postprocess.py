@@ -5,13 +5,14 @@ import argparse
 import hashlib
 import json
 import math
-import mmap
 import re
 import shutil
+import signal
 import tempfile
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -21,21 +22,17 @@ import bottleneck as bn
 import cv2
 import matplotlib
 
-# Preview diagnostics are written to disk, including from worker threads when
-# multiple captures are requested. A GUI backend is both unnecessary and
-# unsafe there (Tk can abort during cross-thread teardown).
+# Diagnostics are rendered off screen, including on the camera host.
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from numpy.lib.stride_tricks import sliding_window_view
 import numpy as np
 from PIL import ExifTags, Image, TiffImagePlugin
 from scipy.optimize import least_squares, minimize, minimize_scalar
 from scipy.interpolate import CubicSpline
 from scipy.ndimage import gaussian_filter1d, uniform_filter1d
 from tqdm import tqdm
-import itertools
 import tifffile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from cuda_renderer import CudaRenderer, native_module
 
 import row_calibration
 from dark_calibration import dark_for_capture, read_capture_settings
@@ -43,11 +40,8 @@ from flat_field import read_factors
 from image_processing import (
     CAMERA_D65_NEUTRAL,
     COLOR_CORRECTION,
-    GREEN_DETAIL_RADIUS,
     NeutralReference,
-    compensate_shadow_chroma,
     estimate_subject_neutral,
-    fuse_aligned_greens,
     green_signal_mean,
     shadow_phase_profile,
     apply_color_transform,
@@ -62,7 +56,6 @@ from vibration import (
     DEFAULT_GROUND_ROWS,
     MIN_GROUND_ROWS,
     estimate_pitch_offsets,
-    reconstruct_pitch_rows,
 )
 
 CAMERA_MAKE = "Alkeria"
@@ -141,8 +134,7 @@ OUTPUT_CHUNK_TARGET = 32768
 EDGE_PADDING_SAMPLE_COLUMNS = 128
 JUSTIFY_SCALE_SIGMA = 0.04
 JUSTIFY_CUT_SIGMA = 20.0  # Pixels in the Bayer-binned annotation image.
-MAX_CONCURRENT_RENDERS = 2
-BACKENDS = ("python", "cuda", "cuda-render")
+
 JITTER_RED = 0
 JITTER_GREEN1 = 1
 JITTER_GREEN2 = 2
@@ -150,8 +142,6 @@ JITTER_BLUE = 3
 
 
 _progress_state = threading.local()
-_render_slots = threading.BoundedSemaphore(MAX_CONCURRENT_RENDERS)
-_stack_write_lock = threading.Lock()
 
 
 def progress(iterable, *, show: bool = True, **tqdm_kwargs):
@@ -308,7 +298,6 @@ class DiskBackedStackPreview:
                 )
             self._expected_widths = expected_widths
         self._file = None
-        self._array = None
         self._chunk_shape = None
         self._written = np.zeros(self.chunk_count, dtype=bool)
 
@@ -317,10 +306,6 @@ class DiskBackedStackPreview:
 
     def __exit__(self, exc_type, exc_value, traceback):
         self.close()
-
-    @property
-    def array(self) -> np.memmap | None:
-        return self._array
 
     def add_chunk(self, index: int, chunk: np.ndarray) -> None:
         if not 0 <= index < self.chunk_count:
@@ -336,7 +321,7 @@ class DiskBackedStackPreview:
                     f"expected {expected_width}"
                 )
 
-        if self._array is None:
+        if self._file is None:
             self.directory.mkdir(parents=True, exist_ok=True)
             self._chunk_shape = chunk.shape
             # TemporaryFile is unlinked immediately on Unix, so even a killed
@@ -347,16 +332,10 @@ class DiskBackedStackPreview:
                 if self._expected_widths is not None
                 else chunk.shape[1]
             )
-            stack_shape = (
+            self._shape = (
                 self.chunk_count * chunk.shape[0],
                 stack_width,
                 chunk.shape[2],
-            )
-            self._array = np.memmap(
-                self._file,
-                dtype=np.uint8,
-                mode="w+",
-                shape=stack_shape,
             )
         elif (
             chunk.shape[0] != self._chunk_shape[0]
@@ -370,45 +349,28 @@ class DiskBackedStackPreview:
                 f"stack chunk has shape {chunk.shape}, expected {self._chunk_shape}"
             )
 
-        row_start = index * chunk.shape[0]
-        row_stop = row_start + chunk.shape[0]
-        stack_width = self._array.shape[1]
-        column_start = (stack_width - chunk.shape[1]) // 2
-        column_stop = column_start + chunk.shape[1]
-        self._array[row_start:row_stop] = 0
-        self._array[row_start:row_stop, column_start:column_stop] = chunk
+        # A single write per row group, even when the camera orientation
+        # requires the groups to be produced in reverse order.
+        extra = self._shape[1] - chunk.shape[1]
+        if extra:
+            chunk = np.pad(chunk, ((0, 0), (extra // 2, extra - extra // 2), (0, 0)))
+        self._file.seek(index * chunk.nbytes)
+        np.ascontiguousarray(chunk).tofile(self._file)
         self._written[index] = True
-        # Bound dirty page-cache growth while several captures render in
-        # parallel. The clean file-backed pages remain reclaimable.
-        self._array.flush()
-        try:
-            self._array._mmap.madvise(mmap.MADV_DONTNEED)
-        except (AttributeError, OSError, ValueError):
-            # madvise is an optional optimization on non-Linux platforms.
-            pass
 
     def write(self, path: Path, exif: np.ndarray) -> bool:
-        if self._array is None:
+        if self._file is None:
             return False
         if not np.all(self._written):
             missing = np.flatnonzero(~self._written)
             raise RuntimeError(f"stack preview is missing chunks {missing.tolist()}")
-        self._array.flush()
-        # OpenCV's encoder can allocate its own working buffers. Serialize only
-        # this final encode while allowing capture analysis and chunk rendering
-        # to remain parallel.
-        with _stack_write_lock:
-            write_jpeg(path, self._array, exif)
+        # Full-size RGB buffers have been released by this point.
+        self._file.seek(0)
+        stack = np.fromfile(self._file, dtype=np.uint8).reshape(self._shape)
+        write_jpeg(path, stack, exif)
         return True
 
     def close(self) -> None:
-        array = self._array
-        self._array = None
-        if array is not None:
-            array.flush()
-            mapping = array._mmap
-            del array
-            mapping.close()
         if self._file is not None:
             self._file.close()
             self._file = None
@@ -429,8 +391,8 @@ def write_linear_dng(
     *,
     captured_at: datetime | None = None,
     exposure_time: tuple[int, int] | None = None,
-) -> None:
-    """Store reconstructed camera counts. White balance only sets AsShotNeutral."""
+) -> str:
+    """Store camera counts with AsShotNeutral and return the finalized file digest."""
     if tifffile is None:
         raise RuntimeError(
             "tifffile is required for DNG export. Install it via `uv pip install tifffile`."
@@ -488,9 +450,10 @@ def write_linear_dng(
     if exposure_time is not None:
         extratags.append((33434, "2I", 1, exposure_time))  # ExposureTime
 
-    tifffile.imwrite(
+    span = tifffile.imwrite(
         path,
         linear,
+        returnoffset=True,
         # RGB describes the three contiguous color samples to tifffile.
         # Older supported versions add two ExtraSamples to LinearRaw.
         photometric="rgb",
@@ -505,11 +468,15 @@ def write_linear_dng(
             tifffile.PHOTOMETRIC.LINEAR_RAW
         )
 
-
-def sha1sum(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    # The contiguous, uncompressed strip is already in memory. Hash the
+    # updated TIFF header and the exact strip bytes without a second disk pass.
     digest = hashlib.sha1(usedforsecurity=False)
     with path.open("rb") as file:
-        while chunk := file.read(chunk_size):
+        if span is not None and span[1] == linear.nbytes:
+            digest.update(file.read(span[0]))
+            digest.update(memoryview(linear).cast("B"))
+            file.seek(sum(span))
+        while chunk := file.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -534,14 +501,13 @@ def write_hashed_linear_dng(
         temporary_path = Path(temporary_file.name)
 
     try:
-        write_linear_dng(
+        dng_sha1 = write_linear_dng(
             temporary_path,
             raw_rgb,
             white_balance,
             captured_at=parse_capture_datetime(metadata_dir),
             exposure_time=parse_exposure_time(metadata_dir),
         )
-        dng_sha1 = sha1sum(temporary_path)
         dng_path = output_dir / f"{name_prefix}_{dng_sha1}.dng"
         temporary_path.replace(dng_path)
     except BaseException:
@@ -717,12 +683,17 @@ def replace_capture_outputs(
     # that the complete output generation has changed.
     staged_paths.sort(key=lambda path: (path.name == stack_name, path.name))
     published_names = {path.name for path in staged_paths}
-    for staged_path in staged_paths:
-        staged_path.replace(output_dir / staged_path.name)
-
-    stale_paths = [path for path in old_paths if path.name not in published_names]
-    for stale_path in stale_paths:
-        stale_path.unlink()
+    # A touchscreen cancellation may interrupt analysis, rendering or staging.
+    # Defer it across the final short set of same-filesystem renames.
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGINT])
+    try:
+        for staged_path in staged_paths:
+            staged_path.replace(output_dir / staged_path.name)
+        stale_paths = [path for path in old_paths if path.name not in published_names]
+        for stale_path in stale_paths:
+            stale_path.unlink()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
     return len(stale_paths), migrated_xmps
 
 
@@ -1124,8 +1095,8 @@ def format_contiguous_segments(indices):
     )
 
 
-def default_raw_cache_bytes(*, cuda=False) -> int:
-    """Leave half the available RAM for analysis, rendering, and other work."""
+def default_raw_cache_bytes() -> int:
+    """Reserve two thirds of available RAM for analysis, rendering, and other work."""
     try:
         available_kib = next(
             int(line.split()[1])
@@ -1153,11 +1124,8 @@ def default_raw_cache_bytes(*, cuda=False) -> int:
                 break
     except (OSError, StopIteration):
         pass
-    # On the 8 GB Jetson, let the OS cache the NVMe files in reclaimable
-    # pages. On larger systems avoid repeated reads from network storage.
-    if cuda and available < 8 * 2**30:
-        return 0
-    return max(0, available // 2)
+    # Leave space for CUDA, the capture process and the widest output row.
+    return max(0, available // 3)
 
 
 class FileDataCache:
@@ -1166,7 +1134,7 @@ class FileDataCache:
         bin_paths,
         dtype,
         rows,
-        max_cache_bytes: int = 512 * 1024 * 1024,
+        max_cache_bytes: int = 96 * 1024 * 1024,
         *,
         read_frame=load_raw_frame,
     ):
@@ -1412,7 +1380,6 @@ def windowed_cross_correlation(
     structure_mask: np.ndarray | None = None,
     structure_mask_scale: int = 1,
     valid_x_range: tuple[float, float] | None = None,
-    cuda=None,
     show_progress: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Estimate green-plane displacement only where scene evidence exists.
@@ -1481,16 +1448,7 @@ def windowed_cross_correlation(
     # is 128 x width (about 82 MiB per green for a 160k-column capture).
     compact_band_count = min(128, height)
     compact_rows = (height // compact_band_count) * compact_band_count
-    compact_file = tempfile.TemporaryFile()
-    compact_features = np.memmap(
-        compact_file,
-        dtype=np.float32,
-        mode="w+",
-        shape=(2, compact_band_count, width),
-    )
-    compact_features[:] = 0.0
-    compact_green1 = compact_features[0]
-    compact_green2 = compact_features[1]
+    compact_green1, compact_green2 = np.zeros((2, compact_band_count, width), np.float32)
     compact_structure = None
     if structure_mask is not None and structure_mask.size:
         # Preserve the mask's inexpensive horizontal downsampling, but put its
@@ -1543,11 +1501,7 @@ def windowed_cross_correlation(
             raise ValueError("green row alignment requires a green channel")
         return aligned
 
-    def vertical_energy(block: np.ndarray) -> np.ndarray:
-        grad_y, grad_x = np.gradient(block)
-        magnitude = np.sqrt(grad_x**2 + grad_y**2) + 0.1 * np.max(block)
-        return grad_x / magnitude
-
+    gpu_registration = native_module().Registration()
     for block_index, x in progress(
         enumerate(block_starts),
         desc="train speed estimation",
@@ -1568,7 +1522,6 @@ def windowed_cross_correlation(
         compact_green1[:, int(x) : int(x) + window_step] = compact_vertical(
             window_1[:, 1 : window_step + 1]
         )
-        window_1 = vertical_energy(window_1)[:, 1 : window_step + 1]
 
         green2_start = int(x) - margin
         window_2_base = green_2[
@@ -1586,31 +1539,15 @@ def windowed_cross_correlation(
         compact_green2[
             :, green2_start : int(x) + window_step + margin
         ] = compact_vertical(window_2_base)
-        window_2_base = vertical_energy(window_2_base)
-
-        green1_energy[block_index] = np.sum(np.square(window_1))
-        central_green2 = window_2_base[
-            :, margin : margin + window_step
-        ]
-        internal_structure[block_index] = 0.5 * (
-            np.count_nonzero(np.abs(window_1) > STRUCTURE_MASK_THRESHOLD)
-            + np.count_nonzero(
-                np.abs(central_green2) > STRUCTURE_MASK_THRESHOLD
-            )
+        scores = gpu_registration.coarse(
+            window_1, window_2_base, 0.1 * float(window_1.max()),
+            0.1 * float(window_2_base.max()), STRUCTURE_MASK_THRESHOLD,
         )
-        for corr_ind in range(corr_size):
-            corr_x = corr_ind - corr_half
-            start = corr_x + margin
-            window_2 = window_2_base[:, start : start + window_step]
-            l1_profiles[block_index, corr_ind] = -np.sum(
-                np.abs(window_1 - window_2)
-            )
-            ncc_numerators[block_index, corr_ind] = np.sum(
-                window_1 * window_2
-            )
-            ncc_green2_energy[block_index, corr_ind] = np.sum(
-                np.square(window_2)
-            )
+        l1_profiles[block_index] = scores[:, 0]
+        ncc_numerators[block_index] = scores[:, 1]
+        ncc_green2_energy[block_index] = scores[:, 2]
+        green1_energy[block_index] = scores[corr_half, 3]
+        internal_structure[block_index] = 0.5 * scores[corr_half, 4]
 
     # A Gaussian derivative is a band-limited, continuously interpolable
     # horizontal feature. Directly registering it removes the large
@@ -1632,9 +1569,6 @@ def windowed_cross_correlation(
         output=compact_green2,
     )
 
-    gpu_registration = None
-    if cuda is not None and window_size <= 4096 and margin <= 128:
-        gpu_registration = cuda.native.Registration()
     good_xs = []
     raw_ys = []
     refined_ys = []
@@ -1691,24 +1625,14 @@ def windowed_cross_correlation(
         legacy_registration = None
         used_band_consensus = compact_structure is not None
 
-        def interpolated_feature_2(displacement: float) -> np.ndarray | None:
+        def global_objective(displacement: float) -> float:
             integer = math.floor(displacement)
-            fraction = displacement - integer
-            index = margin + integer
-            p0 = feature_2_base[:, index - 1 : index - 1 + window_size]
-            p1 = feature_2_base[:, index : index + window_size]
-            p2 = feature_2_base[:, index + 1 : index + 1 + window_size]
-            p3 = feature_2_base[:, index + 2 : index + 2 + window_size]
-            if min(p0.shape[1], p1.shape[1], p2.shape[1], p3.shape[1]) < window_size:
-                return None
-            # Catmull-Rom interpolation preserves the sampled values at each
-            # integer lag while providing a smooth one-dimensional objective.
-            return 0.5 * (
-                2.0 * p1
-                + (-p0 + p2) * fraction
-                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * fraction**2
-                + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * fraction**3
-            )
+            if integer < 1 - margin or integer > margin - 3:
+                return 1.0
+            stats = gpu_registration.measure(integer, 1, displacement - integer, False)
+            dot, energy = stats[:, 0].sum(axis=0)
+            denominator = math.sqrt(global_feature_1_energy * energy)
+            return -float(dot) / denominator if denominator > 0 else 1.0
 
         if compact_structure is None:
             l1_peak_idx = int(np.argmax(l1_profile))
@@ -1729,22 +1653,14 @@ def windowed_cross_correlation(
                 continue
 
             feature_1 -= np.mean(feature_1, axis=1, keepdims=True)
-            feature_1_energy = float(np.sum(np.square(feature_1)))
-            if feature_1_energy <= 0.0:
+            global_feature_1_energy = float(np.sum(np.square(feature_1)))
+            if global_feature_1_energy <= 0.0:
                 continue
-
-            def fractional_registration_objective(displacement: float) -> float:
-                feature_2 = interpolated_feature_2(displacement)
-                if feature_2 is None:
-                    return 1.0
-                feature_2 -= np.mean(feature_2, axis=1, keepdims=True)
-                denominator = math.sqrt(
-                    feature_1_energy * float(np.sum(np.square(feature_2)))
-                )
-                if denominator <= 0.0:
-                    return 1.0
-                return -float(np.sum(feature_1 * feature_2)) / denominator
-
+            gpu_registration.prepare(
+                feature_1, feature_1, np.ones_like(feature_1),
+                np.full(compact_band_count, window_size, np.float64), feature_2_base,
+            )
+            fractional_registration_objective = global_objective
         else:
             mask_columns = (
                 np.arange(window_start, window_stop, dtype=np.int64)
@@ -1770,59 +1686,27 @@ def windowed_cross_correlation(
             )
             supported_bands &= feature_1_band_energy > 0.0
 
-            def band_correlations(feature_2: np.ndarray) -> np.ndarray:
-                feature_2 = np.asarray(feature_2, dtype=np.float32).copy()
-                feature_2_mean = np.sum(
-                    band_weights * feature_2, axis=1, dtype=np.float64
-                ) / safe_support
-                feature_2 -= feature_2_mean[:, None]
-                feature_2_band_energy = np.sum(
-                    band_weights * np.square(feature_2),
-                    axis=1,
-                    dtype=np.float64,
-                )
-                denominator = np.sqrt(
-                    feature_1_band_energy * feature_2_band_energy
-                )
-                numerator = np.sum(
-                    weighted_feature_1 * feature_2,
-                    axis=1,
-                    dtype=np.float64,
-                )
-                return np.divide(
-                    numerator,
-                    denominator,
-                    out=np.full(compact_band_count, np.nan, dtype=np.float64),
-                    where=denominator > 0.0,
-                )
-
             candidate_displacements = np.arange(
                 -corr_half + 1,
                 corr_half,
                 dtype=np.int64,
             )
-            if gpu_registration is None:
-                band_profiles = np.column_stack([
-                    band_correlations(feature_2_base[:, margin + d:margin + d + window_size])
-                    for d in candidate_displacements
-                ])
-            else:
-                global_feature_1 = feature_1 - np.mean(feature_1, axis=1, keepdims=True)
-                gpu_registration.prepare(
-                    weighted_feature_1, global_feature_1, band_weights, safe_support,
-                    feature_2_base,
-                )
+            global_feature_1 = feature_1 - np.mean(feature_1, axis=1, keepdims=True)
+            gpu_registration.prepare(
+                weighted_feature_1, global_feature_1, band_weights, safe_support,
+                feature_2_base,
+            )
 
-                def registered_bands(displacement, count=1):
-                    integer = math.floor(displacement)
-                    stats = gpu_registration.measure(integer, count, displacement - integer, True)
-                    norm = np.sqrt(feature_1_band_energy[:, None] * stats[..., 1])
-                    return np.divide(stats[..., 0], norm, out=np.full_like(norm, np.nan),
-                                     where=norm > 0)
+            def registered_bands(displacement, count=1):
+                integer = math.floor(displacement)
+                stats = gpu_registration.measure(integer, count, displacement - integer, True)
+                norm = np.sqrt(feature_1_band_energy[:, None] * stats[..., 1])
+                return np.divide(stats[..., 0], norm, out=np.full_like(norm, np.nan),
+                                 where=norm > 0)
 
-                band_profiles = registered_bands(
-                    candidate_displacements[0], len(candidate_displacements)
-                )
+            band_profiles = registered_bands(
+                candidate_displacements[0], len(candidate_displacements)
+            )
             quality_profiles = np.nan_to_num(band_profiles, nan=-1.0)
             band_peak = np.max(quality_profiles, axis=1)
             band_contrast = band_peak - np.median(quality_profiles, axis=1)
@@ -1869,12 +1753,7 @@ def windowed_cross_correlation(
             diagnostic_profile[1:-1] = consensus_profile
 
             def fractional_registration_objective(displacement: float) -> float:
-                if gpu_registration is not None:
-                    return -trimmed_band_mean(registered_bands(displacement)[:, 0])
-                feature_2 = interpolated_feature_2(displacement)
-                if feature_2 is None:
-                    return 1.0
-                return -trimmed_band_mean(band_correlations(feature_2))
+                return -trimmed_band_mean(registered_bands(displacement)[:, 0])
 
             # Retain the established whole-window estimate whenever its
             # subpixel optimum is genuinely inside the interval around the
@@ -1896,37 +1775,9 @@ def windowed_cross_correlation(
                 legacy_peak_contrast = legacy_peak_correlation - float(
                     np.median(ncc_profile)
                 )
-                if gpu_registration is None:
-                    global_feature_1 = feature_1 - np.mean(feature_1, axis=1, keepdims=True)
                 global_feature_1_energy = float(
                     np.sum(np.square(global_feature_1))
                 )
-
-                def legacy_fractional_objective(displacement: float) -> float:
-                    if gpu_registration is not None:
-                        integer = math.floor(displacement)
-                        if integer < 1 - margin or integer > margin - 3:
-                            return 1.0
-                        stats = gpu_registration.measure(
-                            integer, 1, displacement - integer, False
-                        )
-                        dot, energy = stats[:, 0].sum(axis=0)
-                        denominator = math.sqrt(global_feature_1_energy * energy)
-                        return -float(dot) / denominator if denominator > 0 else 1.0
-                    feature_2 = interpolated_feature_2(displacement)
-                    if feature_2 is None:
-                        return 1.0
-                    feature_2 -= np.mean(feature_2, axis=1, keepdims=True)
-                    denominator = math.sqrt(
-                        global_feature_1_energy
-                        * float(np.sum(np.square(feature_2)))
-                    )
-                    if denominator <= 0.0:
-                        return 1.0
-                    return (
-                        -float(np.sum(global_feature_1 * feature_2))
-                        / denominator
-                    )
 
                 if (
                     legacy_peak_correlation >= 0.02
@@ -1942,7 +1793,7 @@ def windowed_cross_correlation(
                         legacy_coarse_displacement + 0.75,
                     )
                     candidate = minimize_scalar(
-                        legacy_fractional_objective,
+                        global_objective,
                         bounds=(legacy_lower, legacy_upper),
                         method="bounded",
                         options={"xatol": 1.0e-4, "maxiter": 32},
@@ -2007,12 +1858,6 @@ def windowed_cross_correlation(
             f"{band_consensus_count}/{good_xs.size} windows"
         )
 
-    compact_features.flush()
-    compact_mapping = compact_features._mmap
-    del compact_green1, compact_green2, compact_features
-    compact_mapping.close()
-    compact_file.close()
-
     if output_dir is not None:
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -2051,7 +1896,6 @@ def measure_speed_at_adaptive_stride(
     downsample_steps,
     max_green_down,
     valid_x_range=None,
-    cuda=None,
     show_progress=True,
 ):
     """Return analysis views for skew and measurements in original Bayer columns."""
@@ -2095,7 +1939,6 @@ def measure_speed_at_adaptive_stride(
             structure_mask=mask,
             structure_mask_scale=2**downsample_steps,
             valid_x_range=bounds,
-            cuda=cuda,
             show_progress=show_progress,
         )
         # Match the signed weighted median used by robust_bspline_fit.
@@ -2983,159 +2826,6 @@ def raw_channels(data: np.ndarray):
     return raw_red, raw_green_1, raw_green_2, raw_blue
 
 
-def sharpen(rgb: np.ndarray, *, in_place: bool = False) -> np.ndarray:
-    blur_small = cv2.GaussianBlur(rgb, (0, 0), 1)
-    blur_large = cv2.GaussianBlur(rgb, (0, 0), 2)
-    blur_small += blur_large
-    del blur_large
-    if not in_place:
-        rgb = rgb.copy()
-    np.multiply(rgb, 1.4, out=rgb)
-    np.multiply(blur_small, 0.2, out=blur_small)
-    np.subtract(rgb, blur_small, out=rgb)
-    return rgb
-
-
-LOW_LIGHT_WINDOW = (21, 7)
-
-
-def denoise_low_light(camera: np.ndarray) -> np.ndarray:
-    """Average local Wiener estimates in linear camera counts for display."""
-    # One Bayer column spans about six output pixels in the dim Dec 19
-    # capture. A wider horizontal window sees independent noise samples.
-    def mean(a):
-        return cv2.blur(a, LOW_LIGHT_WINDOW)
-
-    pixels = np.asarray(camera, dtype=np.float32)
-    local = mean(pixels)
-    variance = mean(pixels * pixels) - local * local
-    # Approximate shot and read noise from same-row differences in flat
-    # areas at analog gain 20. Fusion lowers the green channel's noise.
-    noise = local * np.float32([6, 3, 5]) + np.float32([70**2, 69**2, 62**2])
-    weight = np.minimum(noise / np.maximum(variance, 1), 0.88)
-    # Each overlapping window contributes a weighted move toward its own
-    # mean. Keep some texture even when the estimated noise dominates.
-    return pixels + mean(weight * local) - pixels * mean(weight)
-
-
-def patch_denoise(
-    data: np.ndarray,
-    neighbour_size: int = 64,
-    similarity_thresh: float = 3,
-    *,
-    show_progress: bool = True,
-):
-    # Patch-based denoising by searching horizontally along rows for similar 3x3 patches.
-    denoised = data.copy().astype(np.float32)  # Ensure float32 for speed/memory.
-    sqrt_data = np.sqrt(data).astype(np.float32)
-
-    feature_size = 9
-    height, width, channels = data.shape
-    N = width - 2  # Number of patches per row.
-
-    # Center indices in the feature vector (one per channel).
-    center_indices = np.array([0, feature_size, 2 * feature_size])
-
-    time_ab = 0
-    time_bc = 0
-    time_cd = 0
-
-    for row in progress(
-        range(1, height - 1),
-        desc="denoising",
-        show=show_progress,
-    ):
-        time_a = time.time()
-
-        # Extract features (27 x N, float32).
-        feature = np.zeros((3 * feature_size, N), dtype=np.float32)
-        for channel in range(3):
-            offset = channel * feature_size
-            feature[offset + 0] = sqrt_data[row, 1:-1, channel]  # Center.
-            feature[offset + 1] = sqrt_data[row, :-2, channel]  # Left.
-            feature[offset + 2] = sqrt_data[row, 2:, channel]  # Right.
-            feature[offset + 3] = sqrt_data[row - 1, 1:-1, channel]  # Top center.
-            feature[offset + 4] = sqrt_data[row - 1, :-2, channel]  # Top left.
-            feature[offset + 5] = sqrt_data[row - 1, 2:, channel]  # Top right.
-            feature[offset + 6] = sqrt_data[row + 1, 1:-1, channel]  # Bottom center.
-            feature[offset + 7] = sqrt_data[row + 1, :-2, channel]  # Bottom left.
-            feature[offset + 8] = sqrt_data[row + 1, 2:, channel]  # Bottom right.
-
-        time_b = time.time()
-
-        sort_index = np.argsort(np.sum(feature, axis=0))
-
-        feature_sorted = feature[:, sort_index]
-
-        time_c = time.time()
-
-        pad_value = -100.0
-        w = 2 * neighbour_size + 1
-        padded = np.pad(
-            feature_sorted,
-            ((0, 0), (neighbour_size, neighbour_size)),
-            mode="constant",
-            constant_values=pad_value,
-        )
-
-        # Sliding window view: (27, N, w).
-        windows = sliding_window_view(padded, w, axis=1)
-
-        # Center position in each window.
-        center_pos = neighbour_size
-
-        # Compute mask (N, w) by accumulating per-dimension checks (saves memory).
-        mask = np.ones((N, w), dtype=bool)
-        for dim in range(feature.shape[0]):
-            dim_window = windows[dim, :, :]  # (N, w)
-            center_dim = dim_window[:, center_pos]  # (N,)
-            abs_diff = np.abs(dim_window - center_dim[:, np.newaxis])  # (N, w)
-            mask &= abs_diff < similarity_thresh
-
-        # Compute Gaussian weights based on distances for valid patches only
-        gaussian_weights = np.zeros((N, w), dtype=np.float32)
-        for i in range(N):
-            center_feature = feature_sorted[:, i]  # (27,)
-            window_features = windows[:, i, :]  # (27, w)
-            valid_mask = mask[i, :] & (
-                window_features[0, :] != pad_value
-            )  # Valid patches (True in mask and not padded)
-            valid_window = window_features[:, valid_mask]  # (27, num_valid)
-            if valid_window.size > 0:  # Only compute if there are valid patches
-                diff = valid_window - center_feature[:, np.newaxis]  # (27, num_valid)
-                distances = np.sqrt(np.sum(diff**2, axis=0))  # (num_valid,)
-                weights = np.exp(
-                    -0.5 * (distances**2) / (similarity_thresh**2)
-                )  # (num_valid,)
-                weights_sum = np.sum(weights)
-                if weights_sum > 0:  # Avoid division by zero
-                    weights /= weights_sum  # Normalize to sum to 1
-                gaussian_weights[i, valid_mask] = weights  # Assign to valid positions
-
-        # Compute weighted means for each channel using Gaussian weights.
-        for ch in range(3):
-            center_window = windows[center_indices[ch], :, :]  # (N, w)
-            masked = np.ma.masked_array(center_window, mask=~mask)
-            # Apply Gaussian weights to the valid (unmasked) data
-            weighted = masked * gaussian_weights
-            means_sqrt = np.ma.sum(
-                weighted, axis=1
-            )  # Weighted sum (normalized to mean)
-            # Assign to original positions.
-            original_cols = sort_index + 1  # Offset for image indexing.
-            denoised[row, original_cols, ch] = means_sqrt**2
-
-        time_d = time.time()
-
-        time_ab += time_b - time_a
-        time_bc += time_c - time_b
-        time_cd += time_d - time_c
-
-    if show_progress:
-        print("times", time_ab, time_bc, time_cd)
-    return denoised
-
-
 def bin2to1(data):
     h = (data.shape[0] // 2) * 2
     w = (data.shape[1] // 2) * 2
@@ -3155,16 +2845,7 @@ def bin2to1_rgb_u8(data: np.ndarray) -> np.ndarray:
     if height == 0 or width == 0:
         return np.empty((height // 2, width // 2, 3), dtype=np.uint8)
 
-    output = np.empty((height // 2, width // 2, 3), dtype=np.uint8)
-    for start in range(0, height, 128):
-        stop = min(start + 128, height)
-        block = data[start:stop, :width]
-        summed = block[::2, ::2].astype(np.uint16)
-        summed += block[1::2, ::2]
-        summed += block[::2, 1::2]
-        summed += block[1::2, 1::2]
-        output[start // 2:stop // 2] = np.rint(summed * np.float32(0.25))
-    return output
+    return cv2.resize(data[:height, :width], (width // 2, height // 2), interpolation=cv2.INTER_AREA)
 
 
 def moving_region_block_scores(
@@ -3425,6 +3106,7 @@ def build_structure_mask(
     downsample_steps: int,
     max_green_down: float,
     block_columns: int = STRUCTURE_MASK_BLOCK_COLUMNS,
+    downsampled=None,
     show_progress: bool = True,
 ) -> np.ndarray:
     """Build the jitter mask in fixed global-column blocks.
@@ -3451,9 +3133,12 @@ def build_structure_mask(
         read_stop = min(green_view.width, stop + overlap)
         if (stop - start) // downsample == 0:
             continue
-        raw_green = green_view[:, slice(read_start, read_stop)]
-        for _ in range(downsample_steps):
-            raw_green = bin2to1(raw_green)
+        if downsampled is None:
+            raw_green = green_view[:, slice(read_start, read_stop)]
+            for _ in range(downsample_steps):
+                raw_green = bin2to1(raw_green)
+        else:
+            raw_green = downsampled[:, read_start // downsample : read_stop // downsample]
 
         grad_y, grad_x = np.gradient(raw_green)
         magnitude = np.square(grad_x)
@@ -4822,63 +4507,6 @@ def column_exposure_jitter_correction(
     )
 
 
-def interpolate_upsample(arr, off):
-    arr = np.asarray(arr)
-    n = len(arr)
-    if n == 0:
-        return np.empty(0)
-    res = np.zeros(2 * n)
-    if off == 0:
-        # Place original at even indices
-        res[::2] = arr
-        # Interpolate inner odd indices
-        if n > 1:
-            res[1:-1:2] = (res[:-2:2] + res[2::2]) / 2
-        # Repeat at the end for the last odd index
-        res[-1] = res[-2]
-    elif off == 1:
-        # Place original at odd indices
-        res[1::2] = arr
-        # Interpolate inner even indices (starting from 2)
-        if n > 1:
-            res[2::2] = (res[1:-1:2] + res[3::2]) / 2
-        # Repeat at the start for index 0
-        res[0] = res[1]
-    return res
-
-
-def generate_sample_positions(spline, sample_xs, width):
-    sample_positions = []
-    widths = []
-    steps = []
-    x = 0
-    initial_step = float(spline(sample_xs[0]))
-    if not math.isfinite(initial_step) or initial_step == 0.0:
-        raise ValueError("speed spline must have a finite non-zero direction")
-    direction = math.copysign(1.0, initial_step)
-    if direction < 0.0:
-        x = width - 1
-    while 0 <= x < width:
-        sx = float(spline(x))
-        if not math.isfinite(sx) or sx * direction <= 0.0:
-            raise ValueError("speed spline changed direction or became invalid")
-        if abs(sx) < 0.1:
-            sx = direction * 0.1
-        next_x = x + sx
-        if next_x == x:
-            raise ValueError("speed spline step is too small for floating-point progress")
-
-        sample_positions.append(x)
-        widths.append(abs(sx))
-        steps.append(sx)
-        x = next_x
-
-    # This is the reconstruction aperture, not a speed clamp: upsampling still
-    # needs at least one input-pixel support radius for stable interpolation.
-    widths = np.clip(widths, 1, width)
-    return sample_positions, widths, steps
-
-
 def truncate_sample_positions_for_skew(
     sample_positions,
     widths,
@@ -5160,6 +4788,7 @@ def pad_random_edge_columns(
     *,
     prepend: bool,
     background: np.ndarray | None = None,
+    dest: np.ndarray | None = None,
     rng: np.random.Generator | None = None,
 ) -> np.ndarray:
     """Keep any contiguous background and sample the outermost columns for the rest."""
@@ -5170,15 +4799,20 @@ def pad_random_edge_columns(
     missing = output_width - captured_width
     if missing < 0 or data.shape[1] < 1:
         raise ValueError("output width must not be narrower than the input")
+    if dest is None:
+        if not missing and background is None:
+            return data
+        dest = np.empty((data.shape[0], output_width, *data.shape[2:]), data.dtype)
+    start = missing if prepend else 0
+    captured = dest[:, start : start + captured_width]
+    offset = 0
+    for piece in pieces:
+        captured[:, offset:offset + piece.shape[1]] = piece
+        offset += piece.shape[1]
     if not missing:
-        return data if background is None else np.concatenate(pieces, axis=1)
-
+        return dest
     if rng is None:
         rng = np.random.default_rng()
-    padded = np.empty((data.shape[0], output_width, *data.shape[2:]), data.dtype)
-    start = missing if prepend else 0
-    captured = padded[:, start : start + captured_width]
-    np.concatenate(pieces, axis=1, out=captured)
     edge = (
         captured[:, :EDGE_PADDING_SAMPLE_COLUMNS]
         if prepend
@@ -5187,287 +4821,56 @@ def pad_random_edge_columns(
     padding_start = 0 if prepend else captured_width
     for start in range(0, missing, EDGE_PADDING_SAMPLE_COLUMNS):
         count = min(EDGE_PADDING_SAMPLE_COLUMNS, missing - start)
-        padded[:, padding_start + start : padding_start + start + count] = edge[
+        dest[:, padding_start + start : padding_start + start + count] = edge[
             :, rng.integers(edge.shape[1], size=count)
         ]
-    return padded
-
-
-class _SamplingBlocks:
-    """Reuse corrected raw columns across adjacent apertures in either direction."""
-
-    TILE_WIDTH = 256
-
-    def __init__(
-        self,
-        width,
-        sources,
-        models,
-        *,
-        protect_scene,
-        pitch_offsets=None,
-        jitter_x0=0,
-        row_bias=None,
-    ):
-        self.sources = sources  # (Bayer channel index, row phase, view)
-        self.models = models
-        self.jitter_x0 = jitter_x0
-        self.row_bias = row_bias
-        self.protect_scene = protect_scene
-        self.pitch_offsets = pitch_offsets
-        self.width = width
-        self.start = self.stop = 0
-        self.tiles = {}
-        self.planes = []
-
-    def read(self, first, stop):
-        if self.start <= first and stop <= self.stop:
-            return self.planes, self.start
-        self.start = first // self.TILE_WIDTH * self.TILE_WIDTH
-        self.stop = min(math.ceil(stop / self.TILE_WIDTH) * self.TILE_WIDTH, self.width)
-        starts = range(self.start, self.stop, self.TILE_WIDTH)
-        self.tiles = {x: self.tiles[x] for x in starts if x in self.tiles}
-        for x in starts:
-            if x in self.tiles:
-                continue
-            columns = slice(x, min(x + self.TILE_WIDTH, self.stop))
-            tile = []
-            for channel, phase, view in self.sources:
-                pixels = apply_column_models(
-                    view[:, columns],
-                    self.models,
-                    x - self.jitter_x0,
-                    channel,
-                    protect_scene=self.protect_scene,
-                )
-                if self.row_bias is not None:
-                    # Correct fixed rows before pitch moves them off the native grid.
-                    if self.models is None:
-                        pixels = np.array(pixels, dtype=np.float32, copy=True)
-                    row_calibration.correct_rows(pixels, self.row_bias[channel])
-                if self.pitch_offsets is not None:
-                    pixels = reconstruct_pitch_rows(
-                        pixels, self.pitch_offsets[columns], phase
-                    )
-                tile.append(pixels)
-            self.tiles[x] = tile
-        self.planes = self.tiles[self.start]
-        if len(self.tiles) > 1:
-            channels = zip(*(self.tiles[x] for x in starts))
-            self.planes = [np.concatenate(parts, axis=1) for parts in channels]
-        return self.planes, self.start
+    return dest
 
 
 def sample_motion_corrected_chunks(
-    red_view,
-    green1,
-    green2,
-    blue_view,
-    sample_positions,
-    widths,
-    *,
-    stride_x: int = 1,
-    stride_y: int = 1,
-    skew: float = 0.0,
-    max_pix: int = 16384,
-    jitter_models=None,
-    jitter_x0: int = 0,
-    jitter_protect_scene: bool = True,
-    row_bias=None,
-    fuse_green: bool = False,
-    pitch_offsets=None,
-    step_scales=None,
-    chunk_ranges=None,
-    outer_padding_width: int | None = None,
-    pad_edge=pad_random_edge_columns,
-    cuda=None,
-    raw_origin=0,
-    show_progress: bool = True,
+    green1, sample_positions, widths, *, cuda, skew=0.0, max_pix=16384,
+    jitter_models=None, jitter_x0=0, row_bias=None, pitch_offsets=None,
+    step_scales=None, chunk_ranges=None, outer_padding_width=None,
+    pad_edge=pad_random_edge_columns, raw_origin=0, show_progress=True,
 ):
-    """Sample aligned camera RGB on the output grid.
-
-    Print rendering enables green fusion. The arithmetic mean also supports
-    comparisons with the green-only sampler used for geometric analysis.
-    """
-    if stride_x < 1 or stride_y < 1 or max_pix < 1:
-        raise ValueError("sampling strides and chunk size must be positive")
-    indices = list(range(0, len(sample_positions), stride_x))
-    if not indices:
+    """Reconstruct print rows, keeping sampling halos across annotated cuts."""
+    n = len(sample_positions)
+    if max_pix < 1 or len(widths) != n:
+        raise ValueError("invalid sampling grid")
+    if not n:
         return
     if step_scales is None:
-        step_scales = np.ones(len(sample_positions), dtype=np.float32)
-    if len(step_scales) != len(sample_positions):
+        step_scales = np.ones(n, dtype=np.float32)
+    if len(step_scales) != n:
         raise ValueError("step_scales must match sample_positions")
-    if outer_padding_width is not None and outer_padding_width < 1:
-        raise ValueError("outer padding width must be positive")
-
     if chunk_ranges is None:
-        batches = [
-            indices[start : start + max_pix]
-            for start in range(0, len(indices), max_pix)
-        ]
-    else:
-        if stride_x != 1:
-            raise ValueError("explicit chunk ranges require stride_x=1")
-        batches = []
-        previous_start = -1
-        for range_index, chunk_range in enumerate(chunk_ranges):
-            if len(chunk_range) != 2:
-                raise ValueError(f"chunk_ranges[{range_index}] must be (start, stop)")
-            start, stop = map(int, chunk_range)
-            if not 0 <= start < stop <= len(sample_positions):
-                raise ValueError(f"chunk_ranges[{range_index}] is out of bounds")
-            if start < previous_start:
-                raise ValueError("chunk ranges must be ordered")
-            batches.append(list(range(start, stop)))
-            previous_start = start
-
-    out_height = green1.height * 2
-    center_y = (out_height - 1) / 2.0
+        chunk_ranges = [(s, min(n, s + max_pix)) for s in range(0, n, max_pix)]
+    previous = -1
+    for start, stop in chunk_ranges:
+        if not 0 <= start < stop <= n or start < previous:
+            raise ValueError("invalid or unordered chunk range")
+        previous = start
     if pitch_offsets is not None:
         pitch_offsets = np.asarray(pitch_offsets, dtype=np.float32)
         if pitch_offsets.shape != (green1.width,) or not np.isfinite(pitch_offsets).all():
-            raise ValueError(
-                "pitch_offsets must contain one finite offset per input column"
-            )
+            raise ValueError("pitch_offsets must contain one finite offset per input column")
         if not np.any(pitch_offsets):
             pitch_offsets = None
-    if cuda is not None:
-        if not fuse_green or stride_x != 1 or not jitter_protect_scene:
-            raise ValueError("CUDA print sampling requires the full fused grid")
-        yield from cuda.sample(
-            sample_positions, widths, source_width=green1.width, origin=raw_origin,
-            ranges=[(b[0], b[-1] + 1) for b in batches], models=jitter_models,
-            skew=skew, steps=step_scales, pitch=pitch_offsets, row_bias=row_bias,
-            jitter_x0=jitter_x0, stride_y=stride_y, pad_width=outer_padding_width,
-            pad_edge=pad_edge, progress=lambda it, **kw: progress(it, show=show_progress, **kw),
-        )
-        return
-    row_step = 2 if pitch_offsets is None else 1
-    sensor_rows = np.arange(0, out_height, row_step)
-    row_offsets = (sensor_rows - center_y).astype(np.float32)
-    row_idx = np.arange(len(sensor_rows))[:, None]
-    views = (red_view, green1, green2, blue_view)
-    row_phases = (0, 1, 0, 1)
-    blocks = _SamplingBlocks(
-        green1.width,
-        tuple(zip(range(4), row_phases, views)),
-        jitter_models,
-        protect_scene=jitter_protect_scene,
-        pitch_offsets=pitch_offsets,
-        jitter_x0=jitter_x0,
-        row_bias=row_bias,
+    yield from cuda.sample(
+        sample_positions, widths, source_width=green1.width, origin=raw_origin,
+        ranges=chunk_ranges, models=jitter_models, skew=skew, steps=step_scales,
+        pitch=pitch_offsets, row_bias=row_bias, jitter_x0=jitter_x0,
+        pad_width=outer_padding_width, pad_edge=pad_edge,
+        progress=lambda it, **kw: progress(it, show=show_progress, **kw),
     )
-
-    # A whole sensor-row shift swaps the native and interpolated greens.
-    pitch_phase = None
-    if fuse_green and pitch_offsets is not None:
-        pitch_phase = 1 - 2 * np.abs((pitch_offsets + 1) % 2 - 1)
-
-    def sample_lines(sample_idx):
-        xi = sample_positions[sample_idx]
-        wi = widths[sample_idx]
-        skew_scaled = skew * step_scales[sample_idx]
-
-        centers = xi + skew_scaled * row_offsets
-        window_half = int(math.ceil(wi))
-        offsets = np.arange(-window_half, window_half + 1, dtype=np.int32)
-        base = np.floor(centers).astype(np.int32)
-        window_indices = base[:, None] + offsets[None, :]
-        valid = (window_indices >= 0) & (window_indices < green1.width)
-        indices_clipped = np.clip(window_indices, 0, green1.width - 1)
-
-        start_col = int(indices_clipped.min())
-        end_col = int(indices_clipped.max()) + 1
-
-        planes, block_start = blocks.read(start_col, end_col)
-        indices_local = indices_clipped - block_start
-
-        dist = window_indices.astype(np.float32) - centers[:, None].astype(
-            np.float32
-        )
-        weights = np.zeros_like(dist, dtype=np.float32)
-        mask = (np.abs(dist) < wi) & valid
-        weights[mask] = 1 + np.cos(np.pi * dist[mask] / wi)
-        sum_weight = np.sum(weights, axis=1)
-        sum_weight[sum_weight == 0] = 1.0
-
-        lines = []
-        for plane, phase in zip(planes, row_phases):
-            samples = plane[row_idx, indices_local]
-            line = np.sum(samples * weights, axis=1) / sum_weight
-            if pitch_offsets is None:
-                line = interpolate_upsample(line, phase)
-            lines.append(line)
-        phase_weight = 1.0
-        if pitch_phase is not None:
-            phase_weight = np.sum(pitch_phase[indices_clipped] * weights, axis=1) / sum_weight
-        return (*lines, phase_weight)
-
-    for chunk_i, batch_indices in enumerate(batches):
-        raw_sampled = np.empty((out_height, len(batch_indices), 3), dtype=np.float32)
-        # Read neighboring output columns across tile and print-cut boundaries.
-        # Only these small tiles need two aligned, full-resolution green planes.
-        radius = GREEN_DETAIL_RADIUS if fuse_green else 0
-        for tile in progress(
-            range(0, len(batch_indices), 256), desc="sampling chunk", show=show_progress
-        ):
-            count = min(256, len(batch_indices) - tile)
-            first = batch_indices[tile]
-            last = batch_indices[tile + count - 1]
-            left = max(0, first - radius * stride_x)
-            right = min(indices[-1], last + radius * stride_x)
-            positions = range(left, right + 1, stride_x)
-            greens = np.empty((2, out_height, len(positions)), dtype=np.float32)
-            phase_weights = None
-            if pitch_phase is not None:
-                phase_weights = np.empty_like(greens[0])
-            previous = None
-            if left >= stride_x:
-                previous = sample_lines(left - stride_x)
-            for col, idx in enumerate(positions):
-                current = sample_lines(idx)
-                if previous is None:
-                    previous = current
-                # The odd-time red/green exposure supplies the next spatial
-                # column. Align the planes before estimating their responses.
-                greens[0, :, col] = previous[1]
-                greens[1, :, col] = current[2]
-                if phase_weights is not None:
-                    phase_weights[:, col] = 0.5 * (previous[4] + current[4])
-                if first <= idx <= last:
-                    dst = tile + (idx - first) // stride_x
-                    raw_sampled[:, dst, 0] = previous[0]
-                    raw_sampled[:, dst, 2] = current[3]
-                previous = current
-
-            if fuse_green:
-                green = fuse_aligned_greens(*greens, phase_weights=phase_weights)
-            else:
-                green = 0.5 * (greens[0] + greens[1])
-            skip = (first - left) // stride_x
-            raw_sampled[:, tile:tile + count, 1] = green[:, skip:skip + count]
-        if stride_y > 1:
-            raw_sampled = raw_sampled[::stride_y, :, :]
-        if outer_padding_width is not None:
-            if chunk_i in (0, len(batches) - 1):
-                raw_sampled = pad_edge(
-                    raw_sampled, outer_padding_width, prepend=(chunk_i == 0)
-                )
-            if raw_sampled.shape[1] != outer_padding_width:
-                raise RuntimeError("equal-width padding produced an invalid width")
-
-        yield chunk_i, raw_sampled
-        # The consumer drops its reference before requesting the next chunk;
-        # drop the generator's reference too before allocating its successor.
-        del raw_sampled
 
 
 def pad_with_capture_background(
     raw: np.ndarray,
     output_width: int,
-    channels,
+    green1,
     *,
+    dest=None,
     edge_position: float,
     step: float,
     prepend: bool,
@@ -5476,7 +4879,7 @@ def pad_with_capture_background(
     jitter_models=None,
     jitter_x0: int = 0,
     row_bias=None,
-    cuda=None,
+    cuda,
     show_progress: bool = True,
 ) -> np.ndarray:
     """Extend at native speed and fill any shortfall from the captured edge."""
@@ -5487,7 +4890,6 @@ def pad_with_capture_background(
         return raw
     # Include one preceding sample for the Bayer interpolation, just as for
     # ordinary slices. It may be clipped by the capture boundary.
-    _, green1, _, _ = channels
     step = math.copysign(max(abs(step), 0.1), step)
     offsets = (
         np.arange(-sample_count - 1, 0)
@@ -5513,7 +4915,7 @@ def pad_with_capture_background(
     if len(positions) > first:
         _, background = next(
             sample_motion_corrected_chunks(
-                *channels,
+                green1,
                 positions,
                 widths,
                 skew=skew,
@@ -5523,13 +4925,12 @@ def pad_with_capture_background(
                 jitter_x0=jitter_x0,
                 row_bias=row_bias,
                 chunk_ranges=[(first, len(positions))],
-                fuse_green=True,
                 cuda=cuda,
                 show_progress=show_progress,
             )
         )
     return pad_random_edge_columns(
-        raw, output_width, prepend=prepend, background=background
+        raw, output_width, prepend=prepend, background=background, dest=dest
     )
 
 
@@ -5543,20 +4944,12 @@ def sample_skew_corrected_green_chunks(
     stride_y: int = 1,
     max_pix: int = 16384,
     jitter_models=None,
-    cuda=None,
+    cuda,
     raw_origin=0,
     source_stride=1,
     show_progress: bool = True,
 ):
-    """
-    Produce the speed-corrected green image used for zero-skew fitting.
-
-    Skew estimation only consumes the green channel and samples at zero
-    candidate skew. Correct each contiguous raw-coordinate green block once,
-    then reuse those corrected pixels across the overlapping output apertures.
-    This preserves the same radiometry-before-geometry operation order as the
-    full Bayer sampler without reading or correcting red and blue.
-    """
+    """Produce the speed-corrected green image for zero-skew fitting."""
     if stride_x < 1 or stride_y < 1 or max_pix < 1:
         raise ValueError("sampling strides and chunk size must be positive")
     if green1.shape != green2.shape:
@@ -5564,109 +4957,15 @@ def sample_skew_corrected_green_chunks(
     if len(sample_positions) != len(widths):
         raise ValueError("sample_positions and widths must have equal length")
 
-    indices = list(range(0, len(sample_positions), stride_x))
-    if not indices:
+    n = len(range(0, len(sample_positions), stride_x))
+    if not n:
         return
-
-    image_height, image_width = green1.shape
-    if cuda is not None:
-        yield from cuda.sample(
-            sample_positions[::stride_x], widths[::stride_x], source_width=image_width,
-            origin=raw_origin, source_stride=source_stride, green=True, stride_y=stride_y,
-            ranges=[(s, min(len(indices), s + max_pix)) for s in range(0, len(indices), max_pix)],
-            models=jitter_models, progress=lambda it, **kw: progress(it, show=show_progress, **kw),
-        )
-        return
-    blocks = _SamplingBlocks(
-        image_width,
-        ((JITTER_GREEN1, 1, green1), (JITTER_GREEN2, 0, green2)),
-        jitter_models,
-        protect_scene=False,
+    yield from cuda.sample(
+        sample_positions[::stride_x], widths[::stride_x], source_width=green1.width,
+        origin=raw_origin, source_stride=source_stride, green=True, stride_y=stride_y,
+        ranges=[(s, min(n, s + max_pix)) for s in range(0, n, max_pix)],
+        models=jitter_models, progress=lambda it, **kw: progress(it, show=show_progress, **kw),
     )
-    chunk_i = 0
-    for start in range(0, len(indices), max_pix):
-        batch_indices = indices[start : start + max_pix]
-        pad_left = start > 0
-        if pad_left:
-            use_indices = [indices[start - 1]] + batch_indices
-        else:
-            use_indices = list(batch_indices)
-
-        use_positions = np.asarray(
-            [sample_positions[i] for i in use_indices],
-            dtype=np.float64,
-        )
-        use_widths = np.asarray(
-            [widths[i] for i in use_indices],
-            dtype=np.float64,
-        )
-        if (
-            not np.all(np.isfinite(use_positions))
-            or not np.all(np.isfinite(use_widths))
-            or np.any(use_widths <= 0.0)
-        ):
-            raise ValueError("sample positions and widths must be finite and positive")
-
-        sampled_green = np.zeros(
-            (2 * image_height, len(use_indices)),
-            dtype=np.float32,
-        )
-        for j, sample_idx in progress(
-            enumerate(use_indices),
-            total=len(use_indices),
-            desc="sampling skew chunk",
-            show=show_progress,
-        ):
-            xi = sample_positions[sample_idx]
-            wi = widths[sample_idx]
-            window_half = int(math.ceil(wi))
-            base = int(np.floor(xi))
-            offsets = np.arange(
-                -window_half,
-                window_half + 1,
-                dtype=np.int32,
-            )
-            window_indices = base + offsets
-            valid = (window_indices >= 0) & (window_indices < image_width)
-            indices_clipped = np.clip(window_indices, 0, image_width - 1)
-            (green1_block, green2_block), read_start = blocks.read(
-                int(indices_clipped[0]), int(indices_clipped[-1]) + 1
-            )
-            indices_local = indices_clipped - read_start
-
-            green1_values = green1_block[:, indices_local]
-            green2_values = green2_block[:, indices_local]
-
-            dist = indices_clipped.astype(np.float32) - np.float32(xi)
-            weights = np.zeros_like(dist, dtype=np.float32)
-            mask = (np.abs(dist) < wi) & valid
-            weights[mask] = 1 + np.cos(np.pi * dist[mask] / wi)
-            sum_weight = np.sum(weights)
-            if sum_weight == 0.0:
-                sum_weight = np.float32(1.0)
-
-            green1_weighted = (
-                np.sum(green1_values * weights[None, :], axis=1) / sum_weight
-            )
-            green2_weighted = (
-                np.sum(green2_values * weights[None, :], axis=1) / sum_weight
-            )
-            green1_interp = interpolate_upsample(green1_weighted, 1)
-            green2_interp = interpolate_upsample(green2_weighted, 0)
-
-            if j == 0:
-                sampled_green[:, 0] += green1_interp * 0.5
-            if j < len(use_indices) - 1:
-                sampled_green[:, j + 1] += green1_interp * 0.5
-            sampled_green[:, j] += green2_interp * 0.5
-
-        if pad_left:
-            sampled_green = sampled_green[:, 1:]
-        if stride_y > 1:
-            sampled_green = sampled_green[::stride_y, :]
-
-        yield chunk_i, sampled_green
-        chunk_i += 1
 
 
 def _sparse_skew_histogram(
@@ -5881,50 +5180,35 @@ def validate_skew_hough_extents(extents) -> tuple[float, float]:
     return skew_min, skew_max
 
 
-def render_preview_bgr(
-    raw_sampled: np.ndarray,
-    white_balance: np.ndarray,
-    p2: float,
-    p98: float,
-    *,
-    flip_output_180: bool,
-    neutral_reference: NeutralReference | None = None,
-    shadow_profile: np.ndarray | None = None,
-    low_light: bool = False,
-) -> np.ndarray:
-    height = raw_sampled.shape[0]
-    bgr = np.empty(raw_sampled.shape, dtype=np.uint8)
-    # Include the radius of sharpen's widest Gaussian (sigma=2, float32)
-    # and both passes of the optional noise filter at each strip boundary.
-    halo = 8 + (LOW_LIGHT_WINDOW[1] - 1 if low_light else 0)
-    for start in range(0, height, 64):
-        stop = min(height, start + 64)
-        top, bottom = max(0, start - halo), min(height, stop + halo)
-        camera_strip = raw_sampled[top:bottom]
-        if low_light:
-            camera_strip = denoise_low_light(camera_strip)
-        elif neutral_reference is not None or shadow_profile is not None:
-            camera_strip = camera_strip.astype(np.float32, copy=True)
-        if neutral_reference is not None:
-            neutral_reference.correct(camera_strip)
-        elif shadow_profile is not None:
-            compensate_shadow_chroma(camera_strip, white_balance, shadow_profile[top:bottom])
-        rgb = apply_color_transform(camera_strip, white_balance)
-        sharpen(rgb, in_place=True)
-        rgb = rgb[start - top:stop - top]
-        rgb -= p2
-        rgb /= max(p98 - p2, 1.0)
-        if low_light:
-            # Leave midtones alone and retain reflections above the normal
-            # 98th-percentile white point with a smooth highlight roll-off.
-            bright = rgb > 0.75
-            rgb[bright] = 1 - 0.25 * np.exp(-4 * (rgb[bright] - 0.75))
-        np.clip(rgb, 0, 1, out=rgb)
-        encoded = np.where(
-            rgb <= 0.0031308, 12.92 * rgb, 1.055 * rgb ** (1 / 2.4) - 0.055
+class RowWriter:
+    """Overlap one disk/codec worker with the GPU, bounding live row buffers."""
+
+    def __enter__(self):
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nectar-output")
+        self.jpeg = None
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.pool.shutdown(wait=True)
+        if exc_type is None:
+            self.finish()
+
+    def finish(self):
+        if self.jpeg is not None:
+            self.jpeg.result()
+            self.jpeg = None
+
+    def start_dng(self, directory, prefix, camera, balance, capture_dir):
+        # Drop the preceding full-size JPEG input before allocating the next.
+        self.finish()
+        return self.pool.submit(
+            write_hashed_linear_dng, directory, prefix, camera[::-1], balance,
+            capture_dir=capture_dir,
         )
-        bgr[start:stop] = np.rint(255 * encoded[..., ::-1])
-    return np.ascontiguousarray(bgr[:, ::-1] if flip_output_180 else bgr[::-1])
+
+    def start_jpeg(self, dng, bgr, exif):
+        path, _ = dng.result()
+        self.jpeg = self.pool.submit(write_jpeg, path.with_suffix(".jpg"), bgr, exif)
 
 
 def render_output_chunk(
@@ -5939,49 +5223,19 @@ def render_output_chunk(
     jpeg_exif: np.ndarray,
     flip_output_180: bool,
     neutral_reference: NeutralReference | None = None,
-    shadow_profile: np.ndarray | None = None,
-    recovery_balance: np.ndarray | None = None,
     low_light: bool = False,
-    cuda=None,
+    cuda,
+    writer: RowWriter,
 ) -> np.ndarray:
     """Write one full-resolution chunk and return its compact stack preview."""
-    # Recover on the native vertical grid, before either file format or any
-    # display processing. A strip copy keeps the source and working set small.
-    oriented = raw_sampled[:, ::-1] if flip_output_180 else raw_sampled[::-1]
-    if shadow_profile is None or neutral_reference is not None:
-        camera = camera_rgb_u16(oriented)
-    else:
-        camera = np.empty(oriented.shape, dtype=np.uint16)
-        profile = shadow_profile if flip_output_180 else shadow_profile[::-1]
-        # The subject neutral estimates missing channel ratios only. Keep
-        # AsShotNeutral stable for existing raw developer adjustments.
-        if recovery_balance is None:
-            recovery_balance = white_balance
-        for start in range(0, len(camera), 32):
-            rows = slice(start, start + 32)
-            strip = np.array(oriented[rows], dtype=np.float32, order="C", copy=True)
-            np.clip(strip, 0, 65535, out=strip)
-            compensate_shadow_chroma(strip, recovery_balance, profile[rows])
-            np.clip(strip, 0, 65535, out=camera[rows], casting="unsafe")
-    dng_path, _ = write_hashed_linear_dng(
-        output_dir,
-        name_prefix,
-        camera[::-1],
-        white_balance,
-        capture_dir=capture_dir,
+    # Sensor corrections including shadow recovery precede quantization.
+    camera = camera_rgb_u16(raw_sampled[:, ::-1] if flip_output_180 else raw_sampled[::-1])
+    dng = writer.start_dng(output_dir, name_prefix, camera, white_balance, capture_dir)
+    bgr = cuda.display(
+        camera, white_balance, p2, p98,
+        neutral_reference=neutral_reference, low_light=low_light,
     )
-    if cuda is None:
-        bgr = render_preview_bgr(
-            camera[::-1], white_balance, p2, p98,
-            flip_output_180=False, neutral_reference=neutral_reference,
-            low_light=low_light,
-        )
-    else:
-        bgr = cuda.display(
-            camera, white_balance, p2, p98,
-            neutral_reference=neutral_reference, low_light=low_light,
-        )
-    write_jpeg(dng_path.with_suffix(".jpg"), bgr, jpeg_exif)
+    writer.start_jpeg(dng, bgr, jpeg_exif)
     return bin2to1_rgb_u8(bgr)
 
 
@@ -5998,7 +5252,7 @@ def _scan_frame_levels(raw, downsample_steps, measure_jitter):
     down = green.astype(np.float32)
     for _ in range(downsample_steps):
         down = bin2to1(down)
-    return max_green, down.max(), black, white
+    return max_green, down, black, white
 
 
 def process_preview(
@@ -6008,7 +5262,7 @@ def process_preview(
     show_progress: bool = True,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
     raw_cache_bytes: int | None = None,
-    backend: str = "python",
+    profile: bool = False,
     use_speed_constraints: bool = True,
     speed_constraints_file: Path | None = None,
     equal_length_chunks: bool = False,
@@ -6107,15 +5361,21 @@ def process_preview(
     max_green_down = 0
     jitter_black_levels = np.full(4, np.inf, dtype=np.float32)
     jitter_white_levels = np.full(4, -np.inf, dtype=np.float32)
-    if backend not in BACKENDS:
-        raise ValueError(f"unknown postprocessing backend {backend!r}")
     if raw_cache_bytes is None:
-        raw_cache_bytes = default_raw_cache_bytes(cuda=backend != "python")
+        raw_cache_bytes = default_raw_cache_bytes()
     if raw_cache_bytes < 0:
         raise ValueError("raw_cache_bytes must be non-negative")
     scan_width = capture_width if selected is None else int(frame_widths[selected].sum())
     bytes_per_bayer_column = 2 * 4096 * np.dtype(np.uint16).itemsize
     store = RawFrameStore(raw_cache_bytes, scan_width * bytes_per_bayer_column)
+    started = time.monotonic()
+
+    def phase(label):
+        if profile:
+            print(f"{time.monotonic() - started:.2f}s  {label}  "
+                  f"({store.loads} raw reads, {store.bytes_read / 2**20:.1f} MiB)", flush=True)
+
+    phase("Scanning frames")
     dark = dark_for_capture(g, dark_profile) if subtract_dark else None
     if dark is not None:
         # Legacy row and shadow estimators model a table that was already
@@ -6127,14 +5387,11 @@ def process_preview(
     if flat_field is not None and dark is None:
         raise ValueError("--flat-field requires a measured dark reference")
     factors = read_factors(flat_field, g) if flat_field is not None else None
-    cuda = None
-    if backend != "python":
-        from cuda_renderer import CudaRenderer
-        cuda = CudaRenderer(
-            bins, frame_starts, store, dark, factors,
-            margins=(JITTER_BLACK_MARGIN, JITTER_WHITE_MARGIN_MIN,
-                     JITTER_WHITE_MARGIN_FRACTION, JITTER_MAX_RELATIVE_SIGNAL_CORRECTION),
-        )
+    cuda = CudaRenderer(
+        bins, frame_starts, store, dark, factors,
+        margins=(JITTER_BLACK_MARGIN, JITTER_WHITE_MARGIN_MIN,
+                 JITTER_WHITE_MARGIN_FRACTION, JITTER_MAX_RELATIVE_SIGNAL_CORRECTION),
+    )
 
     def calibrated(raw):
         if dark is None:
@@ -6148,21 +5405,33 @@ def process_preview(
     def read_frame(path, **kwargs):
         return calibrated(store.read(path, **kwargs))
 
+    scan_set = set(scan_bins)
+    mask_inputs = []
     row_samples = []
-    for path in progress(scan_bins, desc="scanning raw frames", show=show_progress):
-        raw = load_raw_frame(path, rows=4096)
+    # Original padding and its pitch fit also need the capture margins.
+    # Include them in the initial sequential pass when they fit in RAM.
+    include_margins = (
+        justify_padding == "original"
+        and capture_width * bytes_per_bayer_column <= raw_cache_bytes
+    )
+    read_bins = bins if include_margins else scan_bins
+    for path in progress(read_bins, desc="scanning raw frames", show=show_progress):
+        raw = store.read(path, rows=4096)
         # Cache the unmodified sensor words, including for the compressed path.
         store.remember(path, raw)
+        if path not in scan_set:
+            continue
         raw = calibrated(raw)
         if calibrate_rows:
             sample = row_calibration.sample_rows(raw_channels(raw))
             if sample is not None:
                 row_samples.append(sample)
-        peak, down_peak, black, white = _scan_frame_levels(
+        peak, down, black, white = _scan_frame_levels(
             raw, downsample_steps, ENABLE_COLUMN_JITTER_CORRECTION
         )
         max_green = max(max_green, peak)
-        max_green_down = max(max_green_down, down_peak)
+        max_green_down = max(max_green_down, down.max())
+        mask_inputs.append(down)
         if black is not None:
             np.minimum(jitter_black_levels, black, out=jitter_black_levels)
             np.maximum(jitter_white_levels, white, out=jitter_white_levels)
@@ -6178,10 +5447,11 @@ def process_preview(
                 print(f"row calibration: peak offset {np.abs(row_bias).max():.0f} counts")
     if show_progress:
         print(
-            f"raw cache holds {len(store.frames)}/{len(scan_bins)} frames "
+            f"raw cache holds {len(store.frames)}/{len(read_bins)} frames "
             f"in {store.used / 2**30:.2f} GiB"
         )
 
+    phase("Finding motion")
     motion_cache = FileDataCache(
         scan_bins, dtype=np.uint16, rows=4096, read_frame=read_frame
     )
@@ -6220,6 +5490,7 @@ def process_preview(
     if justify_padding != "original":
         store.retain(selected_bins)
 
+    phase("Estimating color and exposure")
     neutral_reference = capture_neutral_reference(g)
     shadow_profile = None
     recovery_balance = None
@@ -6276,13 +5547,25 @@ def process_preview(
             green1.width,
         )
 
+    phase("Correcting stripes")
+    # Reuse the binned green plane measured during the level scan. If a
+    # file boundary or the ROI splits a bin, recompute on the global grid.
+    downsampled = None
+    scale = STRUCTURE_MASK_DOWNSAMPLE
+    if local_x_start % scale == 0 and np.all(frame_widths[selected] % scale == 0):
+        start = 0 if len(mask_inputs) == len(selected) else selected[0]
+        downsampled = np.concatenate(mask_inputs[start:start + len(selected)], axis=1)
+        downsampled = downsampled[:, local_x_start // scale : local_x_stop // scale]
+    mask_inputs.clear()
     mask_full = build_structure_mask(
         green1,
+        downsampled=downsampled,
         downsample_steps=downsample_steps,
         max_green_down=max_green_down,
         show_progress=show_progress,
     )
 
+    del downsampled
     if STRUCTURE_MASK_DILATE_PX > 0 and mask_full.size > 0:
         dilate_px = max(1, STRUCTURE_MASK_DILATE_PX // STRUCTURE_MASK_DOWNSAMPLE)
         k = 2 * dilate_px + 1
@@ -6313,6 +5596,7 @@ def process_preview(
             local_constraints.cut_positions[0],
             local_constraints.cut_positions[-1],
         )
+    phase("Measuring speed")
     analysis = measure_speed_at_adaptive_stride(
         green1,
         green2,
@@ -6322,7 +5606,6 @@ def process_preview(
         downsample_steps=downsample_steps,
         max_green_down=max_green_down,
         valid_x_range=valid_correlation_range,
-        cuda=cuda if backend == "cuda" else None,
         show_progress=show_progress,
     )
     del mask_full
@@ -6352,17 +5635,13 @@ def process_preview(
     if show_progress:
         print(g, len(bins), data.shape)
 
-    if backend != "cuda":
-        sample_positions, widths, step_scales = generate_sample_positions(
-            spline, analysis.positions, green1.width
-        )
-    else:
-        sample_positions, widths, step_scales = cuda.positions(spline, green1.width)
+    sample_positions, widths, step_scales = cuda.positions(spline, green1.width)
     step_scales = np.asarray(step_scales, dtype=np.float32)
     # chunk size for sampling
     skew_chunk_size = 4096
     hough_stride = 3
 
+    phase("Fitting skew")
     skew = estimate_skew_hough(
         sample_skew_corrected_green_chunks(
             analysis.green1,
@@ -6373,7 +5652,7 @@ def process_preview(
             stride_y=hough_stride,
             max_pix=skew_chunk_size,
             jitter_models=analysis.jitter_models,
-            cuda=cuda if backend == "cuda" else None,
+            cuda=cuda,
             raw_origin=processing_x_start, source_stride=analysis.stride,
             show_progress=show_progress,
         ),
@@ -6467,26 +5746,26 @@ def process_preview(
         fig.savefig(g / "jitter_row_debug.png")
         plt.close(fig)
 
-    background_channels = None
+    phase("Measuring pitch")
+    background_data = None
     if justify_padding == "original":
         background_data = FileDataCache(
             bins, dtype=np.uint16, rows=data.height, read_frame=read_frame
-        )
-        background_channels = tuple(
-            ChannelView(background_data, row_offset=row, col_offset=col)
-            for row, col in ((0, 1), (1, 1), (0, 0), (1, 0))
         )
     pitch_offsets = background_pitch_offsets = None
     if vibration_compensation:
         # Original-background padding uses global capture coordinates. Fit
         # one continuous trajectory across the join and slice it for the ROI.
-        pitch_green = green2 if background_channels is None else background_channels[2]
+        pitch_green = (
+            green2 if background_data is None
+            else ChannelView(background_data, row_offset=0, col_offset=0)
+        )
         fitted_offsets = estimate_pitch_offsets(
             pitch_green,
             ground_at_high_rows=flip_output_180,
             ground_rows=vibration_rows,
         )
-        if background_channels is not None and np.any(fitted_offsets):
+        if background_data is not None and np.any(fitted_offsets):
             background_pitch_offsets = fitted_offsets
             fitted_offsets = fitted_offsets[processing_x_start:processing_x_stop]
         if np.any(fitted_offsets):
@@ -6588,137 +5867,130 @@ def process_preview(
         output_chunk_count = int(math.ceil(len(sample_positions) / chunk_size))
         rendered_sample_count = len(sample_positions)
 
-    # Analysis stays parallel, but cap the image-sized render working sets.
-    # Each 32768-column raw RGB chunk is 1.5 GiB before its DNG/JPEG
-    # temporaries, so six simultaneous renderers remain unnecessarily risky.
     output_dir.mkdir(parents=True, exist_ok=True)
-    with _render_slots:
-        if cuda is not None:
-            # The native renderer reads Raw16 directly. Free the analysis
-            # caches before allocating the first full-width 16-bit image.
-            data.cache.clear()
-            data.cached_bytes = 0
-            cuda.flip = flip_output_180
-            if background_channels is not None:
-                background_data.cache.clear()
-                background_data.cached_bytes = 0
-            if shadow_profile is not None and neutral_reference is None:
-                cuda.gap = shadow_profile
-                cuda.balance = white_balance if recovery_balance is None else recovery_balance
-                shadow_profile = None  # Already recovered before quantization.
-        pad_edge = pad_random_edge_columns
-        if background_channels is not None:
-            cuts = local_constraints.cut_positions
-            if newest_first:
-                cuts = cuts[::-1]
+    # The native renderer reads Raw16 directly. Free the analysis
+    # caches before allocating the first full-width 16-bit image.
+    data.cache.clear()
+    data.cached_bytes = 0
+    cuda.flip = flip_output_180
+    if background_data is not None:
+        background_data.cache.clear()
+        background_data.cached_bytes = 0
+    if shadow_profile is not None and neutral_reference is None:
+        cuda.gap = shadow_profile
+        cuda.balance = white_balance if recovery_balance is None else recovery_balance
+    pad_edge = pad_random_edge_columns
+    if background_data is not None:
+        background_green = ChannelView(background_data, row_offset=1, col_offset=1)
+        cuts = local_constraints.cut_positions
+        if newest_first:
+            cuts = cuts[::-1]
 
-            def pad_original(raw, output_width, *, prepend):
-                edge = chunk_ranges[0][0] if prepend else chunk_ranges[-1][1] - 1
-                return pad_with_capture_background(
-                    raw,
-                    output_width,
-                    background_channels,
-                    edge_position=sample_positions[edge] + selected_global_x0,
-                    step=float(spline(cuts[0] if prepend else cuts[-1])),
-                    prepend=prepend,
-                    skew=skew,
-                    pitch_offsets=background_pitch_offsets,
-                    # Background channels use global capture columns. The
-                    # jitter model starts at the padded processing ROI.
-                    jitter_models=jitter_models,
-                    jitter_x0=processing_x_start,
-                    cuda=cuda,
-                    row_bias=row_bias,
-                    show_progress=show_progress,
-                )
-
-            pad_edge = pad_original
-        with tempfile.TemporaryDirectory(
-            dir=output_dir,
-            prefix=f".{capture_timestamp}_render_",
-        ) as staging_name:
-            staging_dir = Path(staging_name)
-            with DiskBackedStackPreview(
-                staging_dir,
-                output_chunk_count,
-                chunk_widths=stack_chunk_widths,
-            ) as stacked_preview:
-                for chunk_i, raw_sampled in sample_motion_corrected_chunks(
-                    red_view,
-                    green1,
-                    green2,
-                    blue_view,
-                    sample_positions,
-                    widths,
-                    stride_x=1,
-                    stride_y=1,
-                    skew=skew,
-                    max_pix=chunk_size,
-                    jitter_models=jitter_models,
-                    row_bias=row_bias,
-                    pitch_offsets=pitch_offsets,
-                    step_scales=step_scales,
-                    chunk_ranges=chunk_ranges,
-                    outer_padding_width=padded_output_width,
-                    fuse_green=True,
-                    pad_edge=pad_edge,
-                    cuda=cuda, raw_origin=processing_x_start,
-                    show_progress=show_progress,
-                ):
-                    output_chunk_i = (
-                        output_chunk_count - 1 - chunk_i
-                        if flip_output_180
-                        else chunk_i
-                    )
-                    name_prefix = f"{capture_timestamp}_NECTA{output_chunk_i:04d}"
-                    binned = render_output_chunk(
-                        raw_sampled,
-                        output_dir=staging_dir,
-                        name_prefix=name_prefix,
-                        white_balance=white_balance,
-                        p2=p2,
-                        p98=p98,
-                        capture_dir=g,
-                        jpeg_exif=jpeg_exif,
-                        flip_output_180=flip_output_180,
-                        neutral_reference=neutral_reference,
-                        shadow_profile=shadow_profile,
-                        recovery_balance=recovery_balance,
-                        low_light=low_light,
-                        cuda=cuda,
-                    )
-                    del raw_sampled
-                    stack_row = output_chunk_count - 1 - chunk_i if newest_first else chunk_i
-                    stacked_preview.add_chunk(stack_row, binned)
-                    del binned
-
-                stacked_preview.write(
-                    staging_dir / f"{capture_timestamp}_stack.jpg",
-                    jpeg_exif,
-                )
-
-            removed_count, migrated_xmps = replace_capture_outputs(
-                output_dir,
-                staging_dir,
-                capture_timestamp,
+        def pad_original(raw, output_width, *, prepend, dest):
+            edge = chunk_ranges[0][0] if prepend else chunk_ranges[-1][1] - 1
+            return pad_with_capture_background(
+                raw,
+                output_width,
+                background_green,
+                dest=dest,
+                edge_position=sample_positions[edge] + selected_global_x0,
+                step=float(spline(cuts[0] if prepend else cuts[-1])),
+                prepend=prepend,
+                skew=skew,
+                pitch_offsets=background_pitch_offsets,
+                # Background channels use global capture columns. The
+                # jitter model starts at the padded processing ROI.
+                jitter_models=jitter_models,
+                jitter_x0=processing_x_start,
+                cuda=cuda,
+                row_bias=row_bias,
+                show_progress=show_progress,
             )
-            if show_progress and (removed_count or migrated_xmps):
-                print(
-                    f"replaced {removed_count} stale output files; "
-                    f"carried forward {migrated_xmps} XMP sidecars"
-                )
 
+        pad_edge = pad_original
+    phase(f"Rendering row 1 of {output_chunk_count}")
+    with tempfile.TemporaryDirectory(
+        dir=output_dir,
+        prefix=f".{capture_timestamp}_render_",
+    ) as staging_name:
+        staging_dir = Path(staging_name)
+        with DiskBackedStackPreview(
+            staging_dir,
+            output_chunk_count,
+            chunk_widths=stack_chunk_widths,
+        ) as stacked_preview, RowWriter() as writer:
+            for chunk_i, raw_sampled in sample_motion_corrected_chunks(
+                green1,
+                sample_positions,
+                widths,
+                skew=skew,
+                max_pix=chunk_size,
+                jitter_models=jitter_models,
+                row_bias=row_bias,
+                pitch_offsets=pitch_offsets,
+                step_scales=step_scales,
+                chunk_ranges=chunk_ranges,
+                outer_padding_width=padded_output_width,
+                pad_edge=pad_edge,
+                cuda=cuda, raw_origin=processing_x_start,
+                show_progress=show_progress,
+            ):
+                output_chunk_i = (
+                    output_chunk_count - 1 - chunk_i
+                    if flip_output_180
+                    else chunk_i
+                )
+                name_prefix = f"{capture_timestamp}_NECTA{output_chunk_i:04d}"
+                phase(f"Writing row {chunk_i + 1} of {output_chunk_count}")
+                binned = render_output_chunk(
+                    raw_sampled,
+                    writer=writer,
+                    output_dir=staging_dir,
+                    name_prefix=name_prefix,
+                    white_balance=white_balance,
+                    p2=p2,
+                    p98=p98,
+                    capture_dir=g,
+                    jpeg_exif=jpeg_exif,
+                    flip_output_180=flip_output_180,
+                    neutral_reference=neutral_reference,
+                    low_light=low_light,
+                    cuda=cuda,
+                )
+                del raw_sampled
+                stack_row = output_chunk_count - 1 - chunk_i if newest_first else chunk_i
+                stacked_preview.add_chunk(stack_row, binned)
+                del binned
+                if chunk_i + 1 < output_chunk_count:
+                    phase(f"Rendering row {chunk_i + 2} of {output_chunk_count}")
+
+            writer.finish()
+            phase("Writing stack")
+            store.retain(())
+            cuda = None  # Release device scratch before allocating the complete stack.
+            stacked_preview.write(
+                staging_dir / f"{capture_timestamp}_stack.jpg",
+                jpeg_exif,
+            )
+
+        removed_count, migrated_xmps = replace_capture_outputs(
+            output_dir,
+            staging_dir,
+            capture_timestamp,
+        )
+        if show_progress and (removed_count or migrated_xmps):
+            print(
+                f"replaced {removed_count} stale output files; "
+                f"carried forward {migrated_xmps} XMP sidecars"
+            )
+
+    phase("Completed")
     return rendered_sample_count
 
 
 def _parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="Demosaic, dewarp, and render Alkeria line-scan captures."
-    )
-    parser.add_argument(
-        "--backend", choices=BACKENDS, default="python",
-        help="python (reference), cuda (native registration and rendering), "
-             "or cuda-render (reference geometry with native rendering)",
     )
     parser.add_argument(
         "captures",
@@ -6862,9 +6134,10 @@ def _parse_args(argv=None):
     )
     parser.add_argument(
         "--raw-cache-gib", type=float, metavar="GIB",
-        help="RAM budget for raw frames across all workers (default: half of available RAM; 0 disables)",
+        help="RAM budget for raw frames (default: one third of available RAM; 0 disables)",
     )
-    parser.add_argument("--max-workers", type=int, default=6)
+    parser.add_argument("--profile", action="store_true",
+                        help="print elapsed times and cumulative Raw16 reads by stage")
     args = parser.parse_args(argv)
     if args.raw_cache_gib is not None and (
         not math.isfinite(args.raw_cache_gib) or args.raw_cache_gib < 0
@@ -6913,12 +6186,11 @@ def main(argv=None):
         if candidate.is_dir():
             dirs.append(candidate)
         else:
-            print("skipping directory", candidate)
+            raise SystemExit(f"Missing capture directory: {candidate}")
 
     process_kwargs = {"output_dir": output_dir}
-    if args.backend != "python":
-        process_kwargs["backend"] = args.backend
-        args.max_workers = 1
+    if args.profile:
+        process_kwargs["profile"] = True
     if args.flat_field is not None:
         process_kwargs["flat_field"] = args.flat_field.expanduser()
     if args.dark_profile is not None:
@@ -6951,44 +6223,27 @@ def main(argv=None):
         process_kwargs["flip_output_180"] = args.flip_output_180
     if args.skew_hough_extents is not None:
         process_kwargs["skew_hough_extents"] = args.skew_hough_extents
-    if args.raw_cache_gib is not None or len(dirs) > 1:
-        budget = (
-            default_raw_cache_bytes(cuda=args.backend != "python") if args.raw_cache_gib is None
-            else int(args.raw_cache_gib * 2**30)
-        )
-        workers = max(1, min(len(dirs), args.max_workers))
-        process_kwargs["raw_cache_bytes"] = budget // workers
+    if args.raw_cache_gib is not None:
+        process_kwargs["raw_cache_bytes"] = int(args.raw_cache_gib * 2**30)
     if len(dirs) == 1:
-        process_preview(dirs[0], **process_kwargs)
-        return
+        if args.profile:
+            process_kwargs["show_progress"] = False
+        width = process_preview(dirs[0], **process_kwargs)
+        if width == 0:
+            raise SystemExit("No usable output columns")
+        return width
 
-    process_kwargs["show_progress"] = False
-    with ThreadPoolExecutor(max_workers=max(1, args.max_workers)) as executor:
-        future_map = {
-            executor.submit(
-                process_preview,
-                g,
-                **process_kwargs,
-            ): g
-            for g in dirs
-        }
+    # One capture owns the GPU and the raw frame budget at a time.
+    failed = False
+    for g in dirs:
         try:
-            for future in as_completed(tuple(future_map)):
-                # Remove completed futures immediately. In particular, a
-                # failed Future owns its exception traceback, whose
-                # process_preview frame can otherwise retain gigabytes of
-                # arrays until every capture finishes.
-                g = future_map.pop(future)
-                try:
-                    final_width = future.result()
-                    print(f"{g} final_width={final_width}")
-                except Exception as e:
-                    print(f"oh no! {g} {e}")
-                finally:
-                    del future
-        except KeyboardInterrupt:
-            for future in future_map:
-                future.cancel()
+            final_width = process_preview(g, show_progress=False, **process_kwargs)
+            print(f"{g} final_width={final_width}")
+        except Exception as e:
+            print(f"{g} failed: {e}")
+            failed = True
+    if failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

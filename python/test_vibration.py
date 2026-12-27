@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-import preview
+from cuda_fixtures import sample_rgb
 from vibration import estimate_pitch_offsets, reconstruct_pitch_rows
 
 
@@ -69,9 +69,13 @@ class CameraVibrationTest(unittest.TestCase):
                 return self.array[key]
 
         positions = np.linspace(6.3, width - 8.1, 83)
-        expected = np.arange(5, 2 * height - 5)[:, None, None] + [0, 150, 300]
+        # Fused green is signal weighted. Each green follows its own ramp.
+        rows = np.arange(5, 2 * height - 5)
+        odd, even = rows + 100, rows + 200
+        green = (odd**2 + even**2) / (odd + even)
+        expected = np.stack([rows, green, rows + 300], axis=1)[:, None, :]
         for direction in (1, -1):
-            chunks = preview.sample_motion_corrected_chunks(
+            chunks = sample_rgb(
                 *map(View, planes),
                 positions[::direction],
                 np.full(len(positions), 3.2),
@@ -83,7 +87,7 @@ class CameraVibrationTest(unittest.TestCase):
             )
             interior = np.concatenate([chunk for _, chunk in chunks], axis=1)[5:-5]
             np.testing.assert_allclose(
-                interior, np.broadcast_to(expected, interior.shape), atol=1e-4
+                interior, np.broadcast_to(expected, interior.shape), atol=2
             )
 
     def test_row_reconstruction_replicates_nearest_color_sample_at_boundaries(self):

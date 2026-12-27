@@ -164,6 +164,20 @@ PYBIND11_MODULE(_nectar_cuda, m) {
     using nectar::Registration;
     py::class_<Registration>(m, "Registration")
         .def(py::init<>())
+        .def("coarse", [](Registration& r, Array<float> a, Array<float> b,
+                          float floor_a, float floor_b, float threshold) {
+            require(a.ndim() == 2 && b.ndim() == 2 && a.shape(0) == b.shape(0),
+                    "mismatched green windows");
+            int rows = a.shape(0), cols = a.shape(1) - 2;
+            int margin = (b.shape(1) - cols) / 2;
+            require(rows >= 2 && rows <= 4096 && cols > 0 && cols <= 4096 &&
+                        margin >= 2 && margin <= 128 && b.shape(1) == cols + 2 * margin,
+                    "invalid integer correlation window");
+            Array<double> out({2 * margin - 1, 5});
+            r.coarse(rows, cols, margin, a.data(), b.data(), floor_a, floor_b,
+                     threshold, out.mutable_data());
+            return out;
+        })
         .def("prepare", [](Registration& r, Array<float> weighted, Array<float> global,
                            Array<float> mask, Array<double> support, Array<float> search) {
             require(weighted.ndim() == 2 && search.ndim() == 2, "invalid speed windows");

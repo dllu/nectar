@@ -9,6 +9,8 @@ from PIL import Image
 import tifffile
 
 import preview
+from cuda_fixtures import renderer
+from cuda_renderer import native_module
 
 
 class PreviewSpeedConstraintsTest(unittest.TestCase):
@@ -560,7 +562,7 @@ class PreviewSpeedConstraintsTest(unittest.TestCase):
                 patch.object(preview.np.random, "default_rng", return_value=np.random.default_rng(7)),
             ):
                 raw = preview.pad_with_capture_background(
-                    subject, len(columns) + requested, channels,
+                    subject, len(columns) + requested, channels[1], cuda=renderer(channels),
                     edge_position=edge,
                     step=step,
                     prepend=prepend,
@@ -599,7 +601,8 @@ class PreviewSpeedConstraintsTest(unittest.TestCase):
             (False, -1, [3, 2, 1, 0, 0]),
         ):
             raw = preview.pad_with_capture_background(
-                np.full((4, 2, 3), 4096, np.float32), 7, (ConstantView(),) * 4,
+                np.full((4, 2, 3), 4096, np.float32), 7, ConstantView(),
+                cuda=renderer((ConstantView(),) * 4),
                 edge_position=14, step=step, prepend=prepend, skew=0,
                 jitter_models=model, jitter_x0=10, show_progress=False,
             )
@@ -728,27 +731,16 @@ class PreviewSpeedConstraintsTest(unittest.TestCase):
         self.assertTrue(np.all(right[:, 200:] >= 72))
 
     def test_sampling_uses_full_domain_refined_spline(self):
-        def spline(values):
-            return 0.2 + 0.01 * np.asarray(values, dtype=np.float64)
-
-        positions, _widths, steps = preview.generate_sample_positions(
-            spline,
-            np.array([10.0, 20.0]),
-            width=2,
+        positions, steps = native_module().positions(
+            [0., 2.], [[0.], [0.], [0.01], [np.log(0.2)]], 1, 2,
         )
 
         self.assertEqual(positions[0], 0)
         self.assertAlmostEqual(steps[0], 0.2)
 
     def test_sampling_clamps_steps_that_cannot_make_safe_progress(self):
-        def spline(values):
-            values = np.asarray(values, dtype=np.float64)
-            return np.full_like(values, 0.02)
-
-        positions, _widths, steps = preview.generate_sample_positions(
-            spline,
-            np.array([0.0, 1.0]),
-            width=2,
+        positions, steps = native_module().positions(
+            [0., 2.], [[0.], [0.], [0.], [np.log(0.02)]], 1, 2,
         )
 
         self.assertAlmostEqual(positions[1] - positions[0], 0.1)

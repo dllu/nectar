@@ -1,9 +1,9 @@
-"""Bounded Raw16 tile input and output for the optional C++/CUDA backend."""
+"""Bounded Raw16 tile input and output for the C++/CUDA renderer."""
 
 from __future__ import annotations
 
 import importlib.util
-from functools import lru_cache
+from functools import lru_cache, partial
 from importlib.machinery import PathFinder
 from pathlib import Path
 
@@ -22,8 +22,7 @@ def native_module():
     )
     if spec is None:
         raise RuntimeError(
-            "CUDA backend missing for this Python. Build _nectar_cuda as in README.md "
-            "or run with --backend python."
+            "Build _nectar_cuda for this Python as described in README.md."
         )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -35,13 +34,15 @@ def floats(a):
 
 
 class CudaRenderer:
+    HEIGHT = 4096
     TILE = 512
+    DISPLAY_ROWS = 64
     DISPLAY_COLUMNS = 6144
 
     def __init__(self, bins, starts, store, dark, factors, *, margins):
         self.native = native_module()
         self.device = self.native.Renderer()
-        self.bins, self.starts, self.store = bins, starts, store
+        self.bins, self.starts = bins, starts
         self.calibration = dict(
             dark=floats(dark.mean if dark is not None else None),
             flat=floats(factors),
@@ -49,6 +50,9 @@ class CudaRenderer:
         self.margins = margins
         self.gap = self.balance = None
         self.flip = None
+        # Adjacent apertures overlap. Retain the shared frames even on
+        # uncached captures, including across reversed output tiles.
+        self.frame = lru_cache(maxsize=4)(partial(store.read, rows=self.HEIGHT))
 
     def positions(self, spline, width):
         model = spline.log_speed
@@ -60,7 +64,7 @@ class CudaRenderer:
     def raw(self, first, stop, stride):
         """Read only the physical line pairs needed by this aperture span."""
         start_file = self.starts.searchsorted(first, side="right") - 1
-        result = np.empty(((stop - first + stride - 1) // stride, 2, 4096), np.uint16)
+        result = np.empty(((stop - first + stride - 1) // stride, 2, self.HEIGHT), np.uint16)
         dst = 0
         for i in range(start_file, len(self.bins)):
             base, end = self.starts[i:i + 2]
@@ -70,8 +74,8 @@ class CudaRenderer:
             lo += (first - lo) % stride
             if lo >= min(end, stop):
                 continue
-            frame = self.store.read(self.bins[i], rows=4096)
-            part = frame.T.reshape(-1, 2, 4096)[lo - base:min(end, stop) - base:stride]
+            frame = self.frame(self.bins[i])
+            part = frame.T.reshape(-1, 2, self.HEIGHT)[lo - base:min(end, stop) - base:stride]
             result[dst:dst + len(part)] = part
             dst += len(part)
         if dst != len(result):
@@ -124,12 +128,21 @@ class CudaRenderer:
             opts.update(red_gain=self.balance[0] / self.balance[1],
                         blue_gain=self.balance[2] / self.balance[1])
         for chunk, (start, stop) in enumerate(ranges):
-            shape = (len(range(0, 4096, stride_y)), stop - start)
+            width = stop - start
+            extra = 0 if pad_width is None else pad_width - width
+            if extra < 0 or (extra and chunk not in (0, len(ranges) - 1)):
+                raise ValueError("invalid equal-width padding")
+            shape = (len(range(0, self.HEIGHT, stride_y)), width + extra)
             out = np.empty(shape, np.float32) if green else np.empty((*shape, 3), np.uint16)
             # Write into the final DNG memory order through a reversed view.
             # The common orientation step then needs no second full-size RGB.
             if not green and self.flip is not None:
                 out = out[:, ::-1] if self.flip else out[::-1]
+            # Sample directly into the final padded row. Only the outside
+            # background needs to be populated after the train is complete.
+            dest = out
+            if extra:
+                out = dest[:, extra:] if chunk == 0 else dest[:, :width]
             for block in progress(range(start, stop, self.TILE), desc="CUDA sampling"):
                 x = block
                 block_stop = min(stop, block + self.TILE)
@@ -138,7 +151,7 @@ class CudaRenderer:
                     count = min(count, block_stop - x)
                     left = max(0, x - radius - 1)
                     tile = grid[left:x + count + radius]
-                    extent = np.abs(tile[:, 1]) * 2048 + np.ceil(tile[:, 2]) + 1
+                    extent = np.abs(tile[:, 1]) * (self.HEIGHT // 2) + np.ceil(tile[:, 2]) + 1
                     lo = max(0, int(np.floor(np.min(tile[:, 0] - extent))))
                     hi = min(source_width, int(np.ceil(np.max(tile[:, 0] + extent))) + 1)
                     if hi - lo > 2048 and count > 1:
@@ -153,12 +166,10 @@ class CudaRenderer:
                     pixels = self.device.render(raw, tile, x - left, count, green, opts)
                     out[:, x - start:x - start + count] = pixels[::stride_y]
                     x += count
-            if pad_width is not None and chunk in (0, len(ranges) - 1):
-                out = pad_edge(out, pad_width, prepend=chunk == 0)
-            if pad_width is not None and out.shape[1] != pad_width:
-                raise RuntimeError("equal-width padding produced an invalid width")
-            yield chunk, out
-            del out
+            if extra:
+                pad_edge(out, pad_width, prepend=chunk == 0, dest=dest)
+            yield chunk, dest
+            del out, dest
 
     def display(self, camera, balance, p2, p98, *, neutral_reference, low_light):
         """Develop the oriented DNG samples without altering the linear image."""
@@ -178,8 +189,8 @@ class CudaRenderer:
         # contiguous device allocations even on the widest print rows.
         halo_y, halo_x = (14, 28) if low_light else (8, 8)
         bgr = np.empty(camera.shape, np.uint8)
-        for y in range(0, len(camera), 64):
-            end = min(y + 64, len(camera))
+        for y in range(0, len(camera), self.DISPLAY_ROWS):
+            end = min(y + self.DISPLAY_ROWS, len(camera))
             top = max(0, y - halo_y)
             for x in range(0, camera.shape[1], self.DISPLAY_COLUMNS):
                 stop = min(x + self.DISPLAY_COLUMNS, camera.shape[1])

@@ -6,6 +6,7 @@ from unittest.mock import patch
 import numpy as np
 
 import preview
+from cuda_fixtures import renderer, sample_rgb
 
 
 class ColumnJitterCorrectionTest(unittest.TestCase):
@@ -895,35 +896,18 @@ class ColumnJitterCorrectionTest(unittest.TestCase):
             white_levels=np.full(4, 65535.0, dtype=np.float32),
             confidence=np.ones(width, dtype=np.float32),
         )
-        arguments = dict(
-            red_view=raw,
-            green1=raw,
-            green2=raw,
-            blue_view=raw,
-            sample_positions=np.array([2.0]),
-            widths=np.array([0.75]),
-            jitter_models=model,
-        )
-
-        with patch.object(
-            preview,
-            "tqdm",
-            lambda iterable, **_kwargs: iterable,
-        ):
-            protected = next(preview.sample_motion_corrected_chunks(**arguments))[1]
-            geometry = next(
-                preview.sample_motion_corrected_chunks(
-                    **arguments,
-                    jitter_protect_scene=False,
-                )
-            )[1]
+        kwargs = dict(jitter_models=model, show_progress=False)
+        protected = next(sample_rgb(raw, raw, raw, raw, [2.0], [0.75], **kwargs))[1]
+        geometry = next(preview.sample_skew_corrected_green_chunks(
+            raw, raw, [2.0], [0.75], cuda=renderer([raw] * 4), **kwargs,
+        ))[1]
 
         # Rendering limits the correction to 5% of the local signal. Geometry
         # consumes the complete raw-coordinate correction instead.
         np.testing.assert_allclose(protected, 1050.0)
         np.testing.assert_allclose(geometry, 2000.0)
 
-    def test_skew_green_sampler_matches_full_bayer_sampler(self):
+    def test_skew_green_sampler_preserves_stride_across_chunks(self):
         class ArrayView:
             def __init__(self, values):
                 self.values = values
@@ -971,47 +955,17 @@ class ColumnJitterCorrectionTest(unittest.TestCase):
         ]
         widths = [1.0, 1.25, 1.8, 2.1, 1.0, 1.4, 2.25, 1.1, 1.0]
 
-        with patch.object(
-            preview,
-            "tqdm",
-            lambda iterable, **_kwargs: iterable,
-        ):
-            full_chunks = list(
-                preview.sample_motion_corrected_chunks(
-                    views[preview.JITTER_RED],
-                    views[preview.JITTER_GREEN1],
-                    views[preview.JITTER_GREEN2],
-                    views[preview.JITTER_BLUE],
-                    sample_positions,
-                    widths,
-                    stride_x=2,
-                    stride_y=3,
-                    skew=0.0,
-                    max_pix=2,
-                    jitter_models=model,
-                    jitter_protect_scene=False,
-                )
+        def sample(stride_x, stride_y, chunk):
+            images = preview.sample_skew_corrected_green_chunks(
+                views[preview.JITTER_GREEN1], views[preview.JITTER_GREEN2],
+                sample_positions[::2] if stride_x == 1 else sample_positions,
+                widths[::2] if stride_x == 1 else widths,
+                stride_x=stride_x, stride_y=stride_y, max_pix=chunk,
+                jitter_models=model, cuda=renderer(views), show_progress=False,
             )
-            green_chunks = list(
-                preview.sample_skew_corrected_green_chunks(
-                    views[preview.JITTER_GREEN1],
-                    views[preview.JITTER_GREEN2],
-                    sample_positions,
-                    widths,
-                    stride_x=2,
-                    stride_y=3,
-                    max_pix=2,
-                    jitter_models=model,
-                )
-            )
+            return np.concatenate([plane for _, plane in images], axis=1)
 
-        self.assertEqual(len(green_chunks), len(full_chunks))
-        for (full_idx, full_rgb), (green_idx, sampled_green) in zip(
-            full_chunks,
-            green_chunks,
-        ):
-            self.assertEqual(green_idx, full_idx)
-            np.testing.assert_array_equal(sampled_green, full_rgb[:, :, 1])
+        np.testing.assert_array_equal(sample(2, 3, 2), sample(1, 1, 30)[::3])
 
     def test_sparse_skew_histogram_matches_dense_accumulation(self):
         rng = np.random.default_rng(47)

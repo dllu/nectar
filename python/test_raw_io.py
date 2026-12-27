@@ -69,6 +69,17 @@ class RawIoTest(unittest.TestCase):
                     store.retain([])
                     self.assertEqual(store.used, 0)
 
+    def test_profile_counts_raw_bytes_before_conversion_and_skips_cache_hits(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "frame.bin"
+            np.zeros((10, 4), dtype="<u2").tofile(path)
+            store = RawFrameStore(80, 80)
+            store.read(path, rows=4, columns=3, output_dtype=np.float32)
+            self.assertEqual((store.loads, store.bytes_read), (1, 24))
+            store.remember(path, store.read(path, rows=4))
+            store.read(path, rows=4)
+            self.assertEqual((store.loads, store.bytes_read), (2, 104))
+
     def test_partial_cache_falls_back_to_disk_within_budget(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

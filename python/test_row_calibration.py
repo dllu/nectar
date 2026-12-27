@@ -3,6 +3,7 @@ import unittest
 import numpy as np
 
 import preview
+from cuda_fixtures import sample_rgb
 import row_calibration as calibration
 
 
@@ -96,10 +97,10 @@ class RowCalibrationTest(unittest.TestCase):
         measured.flags.writeable = False
 
         def sample(data, correction=None):
-            _, rgb = next(preview.sample_motion_corrected_chunks(
+            _, rgb = next(sample_rgb(
                 *map(Plane, data), np.arange(2, 16), np.ones(14),
                 pitch_offsets=np.linspace(-1.25, 1.25, 18),
-                row_bias=correction, fuse_green=True, show_progress=False,
+                row_bias=correction, show_progress=False,
             ))
             return rgb
 

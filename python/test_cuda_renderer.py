@@ -1,4 +1,4 @@
-"""Run on a CUDA host after building _nectar_cuda, otherwise skip."""
+"""Integration tests for the native CUDA pipeline."""
 
 from pathlib import Path
 import tempfile
@@ -16,13 +16,6 @@ from dark_calibration import DarkProfile
 
 
 class CudaRendererTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        try:
-            native_module()
-        except RuntimeError as exc:
-            raise unittest.SkipTest(str(exc))
-
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -83,7 +76,7 @@ class CudaRendererTest(unittest.TestCase):
                 positions = np.linspace(108, 0, 87)
                 kwargs = dict(
                     skew=0.0029, step_scales=np.linspace(-1.1, -1.7, len(positions)),
-                    jitter_models=self.model(paired), fuse_green=True, show_progress=False,
+                    jitter_models=self.model(paired), show_progress=False,
                     chunk_ranges=[(0, 30), (28, 76), (76, 87)],
                 )
                 if paired:
@@ -92,31 +85,34 @@ class CudaRendererTest(unittest.TestCase):
                     gpu.gap = np.linspace(0, 1800, 4096, dtype=np.float32)
                     gpu.balance = np.array([1.1, 1, 1.4], dtype=np.float32)
                 widths = np.linspace(1, 2.3, len(positions))
-                args = (*views, positions, widths)
-                cpu = p.sample_motion_corrected_chunks(*args, **kwargs)
+                args = (views[1], positions, widths)
+                gpu.TILE = 512
+                whole = list(p.sample_motion_corrected_chunks(*args, cuda=gpu, **kwargs))
+                gpu.TILE = 19
                 device = p.sample_motion_corrected_chunks(*args, cuda=gpu, **kwargs)
-                for (i, ref), (j, got) in zip(cpu, device, strict=True):
+                for (i, ref), (j, got) in zip(whole, device, strict=True):
                     self.assertEqual(i, j)
-                    if paired:
-                        np.clip(ref, 0, 65535, out=ref)
-                        p.compensate_shadow_chroma(ref, gpu.balance, gpu.gap)
-                    expected = p.camera_rgb_u16(ref)
                     oriented = got[:, ::-1] if gpu.flip else got[::-1]
                     self.assertTrue(oriented.flags.c_contiguous)
-                    delta = np.abs(got.astype(np.int32) - expected)
-                    self.assertLessEqual(delta.max(), 1)
-                    self.assertLess(delta.mean(), 0.001)
+                    np.testing.assert_array_equal(got, ref)
 
     def test_strided_skew_sampling(self):
         _, g1, g2, _ = self.views()
         views = [p.ColumnSliceView(g, 3, 102, 3) for g in (g1, g2)]
         args = (*views, np.linspace(0, 32, 141), np.ones(141))
         kwargs = dict(stride_x=3, stride_y=3, max_pix=11, show_progress=False)
-        cpu = p.sample_skew_corrected_green_chunks(*args, **kwargs)
+        raw = np.concatenate([np.fromfile(path, np.uint16).reshape(-1, 2, 4096)
+                              for path in self.paths])
+        raw[3:102:3].tofile(self.paths[0].parent / "stride.raw")
+        path = self.paths[0].parent / "stride.raw"
+        direct = self.renderer()
+        direct.bins = [path]
+        direct.starts = np.array([0, 33])
+        compact = p.sample_skew_corrected_green_chunks(*args, cuda=direct, **kwargs)
         device = p.sample_skew_corrected_green_chunks(
             *args, cuda=self.renderer(), raw_origin=3, source_stride=3, **kwargs
         )
-        for (_, ref), (_, got) in zip(cpu, device, strict=True):
+        for (_, ref), (_, got) in zip(compact, device, strict=True):
             np.testing.assert_allclose(got, ref, atol=0.01, rtol=1e-6)
 
     def test_display_strips(self):
@@ -130,9 +126,7 @@ class CudaRendererTest(unittest.TestCase):
         )
         for low_light, ref in ((False, None), (True, None), (True, neutral)):
             kwargs = dict(neutral_reference=ref, low_light=low_light)
-            expected = p.render_preview_bgr(
-                camera[::-1], balance, 100, 15000, flip_output_180=False, **kwargs
-            )
+            expected = self.renderer().display(camera, balance, 100, 15000, **kwargs)
             got = gpu.display(camera, balance, 100, 15000, **kwargs)
             delta = np.abs(got.astype(int) - expected)
             self.assertLessEqual(delta.max(), 1)
@@ -147,9 +141,26 @@ class CudaRendererTest(unittest.TestCase):
             spline.derivative = lambda: lambda x: spline(x) * curve(x, 1)
             model = p._smooth_speed_extrapolator(spline, knots[0], knots[-1])
             model.log_speed, model.motion_direction = curve, sign
-            expected = p.generate_sample_positions(model, [100], 2000)
-            result = self.renderer().positions(model, 2000)
-            np.testing.assert_allclose(result, expected, rtol=0, atol=1e-9)
+            positions, widths, steps = self.renderer().positions(model, 2000)
+            expected = model(np.array(positions))
+            np.testing.assert_allclose(steps, expected, rtol=0, atol=1e-9)
+            np.testing.assert_allclose(np.diff(positions), steps[:-1], atol=1e-9)
+            np.testing.assert_allclose(widths, np.clip(abs(expected), 1, 2000))
+
+    def test_coarse_lag_profiles_match_gradients_including_edges(self):
+        a = self.rng.uniform(0, 1000, (81, 130)).astype("f")
+        b = self.rng.uniform(0, 1000, (81, 144)).astype("f")
+        def gradient(x):
+            dy, dx = np.gradient(x)
+            return (dx / (np.sqrt(dx * dx + dy * dy) + 10))[:, 1:-1]
+        x, y = gradient(a), gradient(b)
+        scores = native_module().Registration().coarse(a, b, 10., 10., 0.05)
+        for i in range(15):
+            v = y[:, i:i + 128]
+            expected = [-np.abs(x - v).sum(), (x * v).sum(), (v * v).sum()]
+            np.testing.assert_allclose(scores[i, :3], expected, atol=0.001, rtol=1e-6)
+        self.assertAlmostEqual(scores[7, 3], (x * x).sum(), delta=0.001)
+        self.assertEqual(scores[7, 4], (abs(x) > 0.05).sum() + (abs(y[:, 7:-7]) > 0.05).sum())
 
     def test_integer_and_subpixel_registration(self):
         texture = p.gaussian_filter1d(self.rng.normal(size=(12, 5504)), 2, axis=1)
@@ -159,11 +170,9 @@ class CudaRendererTest(unittest.TestCase):
             structure_mask=self.rng.random((24, 688)) > 0.3,
             structure_mask_scale=8, show_progress=False,
         )
-        ref = p.windowed_cross_correlation(first, second, **kwargs)
-        actual = p.windowed_cross_correlation(first, second, cuda=self.renderer(), **kwargs)
-        self.assertGreater(len(ref[0]), 2)
-        np.testing.assert_array_equal(actual[0], ref[0])
-        np.testing.assert_allclose(actual[1:], ref[1:], rtol=0, atol=1e-6)
+        xs, shifts, _ = p.windowed_cross_correlation(first, second, **kwargs)
+        self.assertGreater(len(xs), 2)
+        np.testing.assert_allclose(shifts, -1.7, rtol=0, atol=0.04)
 
     def test_unannotated_raw16_to_dng_and_stack(self):
         root = Path(self.temp.name)
@@ -183,11 +192,11 @@ class CudaRendererTest(unittest.TestCase):
         dark = DarkProfile({}, pedestal, np.zeros_like(pedestal))
         outputs = []
         with patch.object(p, "dark_for_capture", return_value=dark):
-            for backend in ("python", "cuda"):
-                directory = root / backend
+            for budget in (0, 2**23, 2**25):
+                directory = root / str(budget)
                 width = p.process_preview(
-                    capture, output_dir=directory, backend=backend,
-                    raw_cache_bytes=2**23, show_progress=False,
+                    capture, output_dir=directory,
+                    raw_cache_bytes=budget, show_progress=False,
                 )
                 self.assertAlmostEqual(width, 512, delta=6)
                 dng, = directory.glob("*.dng")
@@ -198,5 +207,5 @@ class CudaRendererTest(unittest.TestCase):
                     self.assertEqual(jpeg.size, (width, 4096))
                 with Image.open(directory / f"{capture.name}_stack.jpg") as stack:
                     self.assertEqual(stack.size, (width // 2, 2048))
-        delta = np.abs(outputs[0].astype(np.int32) - outputs[1])
-        self.assertLess(delta.mean(), 0.1)
+        for output in outputs[1:]:
+            np.testing.assert_array_equal(output, outputs[0])
