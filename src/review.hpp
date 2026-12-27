@@ -3,11 +3,13 @@
 #include <chrono>
 #include <memory>
 
+struct ImFont;
+
 namespace nectar {
 
 class ReviewController {
    public:
-    ReviewController();
+    explicit ReviewController(ImFont* label_font = nullptr);
     ~ReviewController();
     ReviewController(const ReviewController&) = delete;
     ReviewController& operator=(const ReviewController&) = delete;

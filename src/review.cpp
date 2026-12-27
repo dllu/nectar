@@ -1,5 +1,6 @@
 #include "review.hpp"
 #include "postprocess_job.hpp"
+#include "stack_viewer.hpp"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -13,6 +14,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -23,11 +25,27 @@ namespace fs = std::filesystem;
 
 namespace nectar {
 
+namespace {
+fs::path stack_path(const fs::path& capture) {
+    return capture.parent_path() / "raw" / (capture.filename().string() + "_stack.jpg");
+}
+
+std::optional<fs::file_time_type> stack_time(const fs::path& capture) {
+    std::error_code ec;
+    auto path = stack_path(capture);
+    if (!fs::is_regular_file(path, ec)) return {};
+    auto time = fs::last_write_time(path, ec);
+    if (ec) return {};
+    return time;
+}
+}  // namespace
+
 struct ReviewController::Impl {
     struct CaptureEntry {
         fs::path path;
         std::string name;
         fs::file_time_type timestamp;
+        bool processed;
     };
 
     class CapturePreviewer {
@@ -97,14 +115,26 @@ struct ReviewController::Impl {
 
     enum class Mode { Listing, Reviewing };
 
-    Impl() { refresh_capture_dirs(); }
+    explicit Impl(ImFont* font) : label_font(font) { refresh_capture_dirs(); }
+
+    void push_label_font() const {
+        ImGui::PushFont(ImGui::GetContentRegionAvail().x >= 1220 ? label_font : nullptr);
+    }
 
     bool mode_is_listing() const { return mode == Mode::Listing; }
 
     void update(std::chrono::steady_clock::time_point now) {
-        if (mode == Mode::Listing && now - last_scan_time >= scan_interval) {
+        if (now - last_scan_time < scan_interval) return;
+        last_scan_time = now;
+        if (mode == Mode::Listing) {
             refresh_capture_dirs();
-            last_scan_time = now;
+        } else {
+            auto time = stack_time(selected_capture_path);
+            if (time != stack_timestamp) {
+                stack_timestamp = time;
+                if (!time) stack.close();
+                else if (stack.active()) stack.open(stack_path(selected_capture_path));
+            }
         }
     }
 
@@ -135,7 +165,9 @@ struct ReviewController::Impl {
             }
         }
         if (!job.capture().empty()) {
-            ImGui::SameLine(0, 24);
+            if (ImGui::GetWindowContentRegionMax().x - ImGui::GetItemRectMax().x >
+                ImGui::GetFontSize() * 43 + 200)
+                ImGui::SameLine(0, 24);
             draw_job();
         }
         if (!ImGui::BeginPopupModal("CUDA postprocessing", nullptr,
@@ -172,43 +204,83 @@ struct ReviewController::Impl {
     }
 
     void render_listing() {
+        push_label_font();
         draw_job();
         ImGui::Text("Captures in %s", nectar::k_capture_root);
         ImGui::Separator();
         ImVec2 child_size = ImGui::GetContentRegionAvail();
+        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 36.f);
         if (ImGui::BeginChild("capture_list", child_size, true)) {
             if (capture_entries.empty()) {
                 ImGui::Text("No captures found.");
             } else {
+                const float column = ImGui::CalcTextSize("0000-00-00-00-00-00").x + 52;
+                const float status = ImGui::CalcTextSize("Processed").x + 48;
+                const float remaining = ImGui::GetContentRegionAvail().x - 2 * column - status;
+                const ImVec2 size(std::clamp((remaining - 8) / 2, 100.f, 164.f), 58);
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                                    ImVec2(4, (size.y - ImGui::GetFontSize()) / 2));
                 for (size_t i = 0; i < capture_entries.size(); ++i) {
                     const auto& entry = capture_entries[i];
                     const std::string ts = format_time(entry.timestamp);
                     ImGui::PushID(static_cast<int>(i));
+                    ImGui::AlignTextToFramePadding();
                     ImGui::TextUnformatted(entry.name.c_str());
-                    ImGui::SameLine(250.0f);
+                    ImGui::SameLine(column);
                     ImGui::TextUnformatted(ts.c_str());
-                    ImGui::SameLine();
-                    if (ImGui::Button(
-                            "View", ImVec2(160.0f, 55.0f))) {
-                        open_capture(entry);
+                    ImGui::SameLine(2 * column);
+                    if (entry.processed)
+                        ImGui::TextColored(ImVec4(.42f, .92f, .69f, 1), "Processed");
+                    else
+                        ImGui::TextDisabled("Raw only");
+                    ImGui::SameLine(2 * column + status);
+                    if (ImGui::Button("View raw", size)) open_capture(entry, false);
+                    if (entry.processed) {
+                        ImGui::SameLine();
+                        if (ImGui::Button("View stack", size)) open_capture(entry, true);
                     }
                     ImGui::Separator();
                     ImGui::PopID();
                 }
+                ImGui::PopStyleVar();
             }
         }
         ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopFont();
     }
 
     void render_review() {
+        push_label_font();
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                            ImVec2(4, (k_slider_track_height - ImGui::GetFontSize()) / 2));
+        ImGui::AlignTextToFramePadding();
         ImGui::Text("Capture: %s", selected_capture_name.c_str());
-        if (!bin_files.empty()) {
+        if (stack_timestamp) {
+            ImGui::SameLine(0, 24);
+            if (ImGui::Button(stack.active() ? "Raw frames" : "View stack",
+                              ImVec2(160, k_slider_track_height))) {
+                if (stack.active()) stack.close();
+                else stack.open(stack_path(selected_capture_path));
+            }
+        }
+        if (!stack.active() && !bin_files.empty()) {
+            // A direct stack view can stay entirely independent of the raw data.
+            if (selected_bin_index < 0) select_bin(0);
             ImGui::SameLine(0, 24);
             ImGui::Text("%s (%d / %zu)",
                         bin_files[selected_bin_index].filename().c_str(),
                         selected_bin_index + 1, bin_files.size());
         }
+        ImGui::PopStyleVar();
         draw_postprocess();
+        if (stack.active()) {
+            ImGui::Separator();
+            stack.draw();
+            ImGui::PopFont();
+            return;
+        }
+        ImGui::PopFont();
         settings.draw();
         ImGui::Separator();
         if (bin_files.empty()) {
@@ -249,6 +321,7 @@ struct ReviewController::Impl {
             CaptureEntry ce;
             ce.path = entry.path();
             ce.name = entry.path().filename().string();
+            ce.processed = stack_time(ce.path).has_value();
             std::error_code ts_ec;
             ce.timestamp = entry.last_write_time(ts_ec);
             capture_entries.push_back(std::move(ce));
@@ -278,9 +351,11 @@ struct ReviewController::Impl {
         return buffer;
     }
 
-    void open_capture(const CaptureEntry& entry) {
+    void open_capture(const CaptureEntry& entry, bool show_stack) {
         selected_capture_path = entry.path.string();
         selected_capture_name = entry.name;
+        stack_timestamp = stack_time(entry.path);
+        if (show_stack && stack_timestamp) stack.open(stack_path(entry.path));
         // Match the mounting change documented in python/postprocess.py.
         // Undated captures use the current live camera orientation.
         std::tm captured_at{};
@@ -290,15 +365,13 @@ struct ReviewController::Impl {
                           captured_at.tm_year + 1900 >= 2026;
         settings = read_settings(entry.path);
         load_bin_files(entry.path);
-        if (!bin_files.empty()) {
-            select_bin(0);
-        } else {
-            last_error = "No .bin files found";
-        }
         mode = Mode::Reviewing;
     }
 
     void close_capture() {
+        stack.close();
+        stack_timestamp.reset();
+        last_scan_time = {};
         mode = Mode::Listing;
         bin_files.clear();
         selected_bin_index = -1;
@@ -311,6 +384,7 @@ struct ReviewController::Impl {
 
     void load_bin_files(const fs::path& path) {
         bin_files.clear();
+        selected_bin_index = -1;
         std::error_code ec;
         fs::directory_iterator it(path, ec);
         if (ec) return;
@@ -324,7 +398,6 @@ struct ReviewController::Impl {
             }
         }
         std::sort(bin_files.begin(), bin_files.end());
-        selected_bin_index = bin_files.empty() ? -1 : 0;
     }
 
     static CaptureSettings read_settings(const fs::path& dir) {
@@ -356,6 +429,7 @@ struct ReviewController::Impl {
     }
 
     Mode mode = Mode::Listing;
+    ImFont* label_font;
     std::vector<CaptureEntry> capture_entries;
     std::chrono::steady_clock::time_point last_scan_time =
         std::chrono::steady_clock::now();
@@ -373,9 +447,11 @@ struct ReviewController::Impl {
     PostprocessJob::Layout layout = PostprocessJob::Layout::Automatic;
     bool annotated = false;
     CapturePreviewer previewer;
+    std::optional<fs::file_time_type> stack_timestamp;
+    StackViewer stack;
 };
 
-ReviewController::ReviewController() : impl_(std::make_unique<Impl>()) {}
+ReviewController::ReviewController(ImFont* font) : impl_(std::make_unique<Impl>(font)) {}
 
 ReviewController::~ReviewController() = default;
 

@@ -867,7 +867,7 @@ int main(int argc, char* argv[]) {
         last_save_toggle = now;
         return true;
     };
-    nectar::ReviewController review_controller;
+    nectar::ReviewController review_controller(temperature_font);
     auto start_capture_session = [&]() {
         if (nc.save.load() || nc.calibrating() || !cam_status.connected ||
             ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {

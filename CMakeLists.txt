@@ -16,16 +16,19 @@ set(OpenGL_GL_PREFERENCE GLVND)
 
 find_package(OpenGL REQUIRED)
 find_package(SDL2 REQUIRED)
+find_package(JPEG REQUIRED)
 set(NECTA_INCLUDE_DIRS
 	${PROJECT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}/third-party
     ${OPENGL_INCLUDE_DIR}
     ${SDL2_INCLUDE_DIRS}
+    ${JPEG_INCLUDE_DIR}
     /usr/include/libalkusb3/
 )
 set(NECTA_LIBRARIES
     ${OPENGL_LIBRARIES}
     ${SDL2_LIBRARIES}
+    ${JPEG_LIBRARIES}
     /usr/lib/libalkusb3.so.1.13.0
 )
 
@@ -55,6 +58,8 @@ add_executable(necta
     src/main.cpp
     src/calibration.cpp
     src/review.cpp
+    src/stack_image.cpp
+    src/stack_viewer.cpp
     src/postprocess_job.cpp
     src/utils.cpp
 )

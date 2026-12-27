@@ -14,6 +14,7 @@ Some simple programs for capturing images from Alkeria Necta line scan camera.
 1. Alkeria Necta USB3 camera with proprietary binary drivers version 1.11. If you are using Arch Linux, you can install them using the PKGBUILD in the `arch-linux` directory. If on Ubuntu, just install using the deb file that you download from the Alkeria Download Area.
 2. [imgui](https://github.com/ocornut/imgui) 1.91.9 and above
 3. SDL2
+4. libjpeg-turbo development files for the capture UI (`libjpeg-turbo8-dev` on Ubuntu)
 
 ## Capture with a measured dark reference
 
@@ -113,7 +114,19 @@ subdirectory of that root. Use `--output-dir` to keep a separate copy.
 
 #### Processing from the touchscreen
 
-Open **Review captures**, tap **View** beside a capture, then **Postprocess**.
+Open **Review captures**. A capture is marked **Processed** when
+`raw/<capture>_stack.jpg` exists next to the capture directory. Tap
+**View stack** to open it or **View raw** to inspect the sensor frames.
+You can switch between the stack and the same raw frame during review.
+The list and open capture check for new or replaced stacks once a second.
+
+The stack opens fitted to the screen. Drag to pan, pinch or scroll to zoom,
+or use **+** and **-**. Double-tap a detail to see it at **1:1** and
+double-tap again to return to **Fit**. The viewer loads an overview first
+and sharpens the visible area after you stop moving. The full-resolution
+stack can be larger than the GPU's texture limit.
+
+To process a capture, open either view and tap **Postprocess**.
 JPEG processing adjusts to the measured noise and highlights. When a capture has
 `speed_constraints.json`, **As annotated** uses its existing cuts. **Pad ends**
 fills the short outer rows. **Justify rows** adjusts the interior sampling
