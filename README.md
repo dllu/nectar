@@ -5,9 +5,12 @@ Nectar
 
 ![Caltrain](https://i.dllu.net/caltrain317_4c6c80561b5156c3.jpg)
 
-![Screenshot](https://i.dllu.net/2024-09-01-10-03-37_c1f08f5150abd503.png)
+Nectar records passing trains with an Alkeria NECTA line-scan camera.
+On the Jetson touchscreen you can [inspect raw frames](#review-captures),
+[process a capture](#processing-from-the-touchscreen) and zoom from the
+whole train down to the lettering on a cab.
 
-Some simple programs for capturing images from Alkeria Necta line scan camera.
+![The Jetson viewer at 78% zoom, showing the blue cab stripe and CRH2A-4070 lettering](docs/screenshots/crh2a-cab.webp)
 
 ## Prerequisites
 
@@ -32,6 +35,11 @@ temperature when the selected dark was measured. The Jetson readings show
 CPU, GPU and the hottest available SoC sensor. A dash means no recent
 reading is available.
 
+![Capture controls showing the Raw16 black offset, shutter, gain and live temperatures](docs/screenshots/capture-controls.png)
+
+Here the camera has warmed to 48 °C since the dark reference was measured
+at 44 °C. The amber **Recalibrate** warning flags that difference.
+
 1. Let the camera reach operating temperature. Select a shutter and CDS
    setting. The default is 100 µs (1000 ticks), CDS on and analog gain 10.
    The **100 us** button restores that shutter after a slider change.
@@ -42,6 +50,9 @@ reading is available.
    or **All gains 0-20**. Leave the cap on until the confirmation appears.
    A sweep covers the selected CDS setting and shutter. Repeat with CDS off
    if needed. Cancel stops after the current gain and retains completed profiles.
+
+   ![Lens cap calibration dialog with the current shutter and gain, single-gain calibration and a full gain sweep](docs/screenshots/dark-calibration.png)
+
 3. Remove the cap. Check the four live R, G1, G2 and B histograms. Each
    counts all 4096 ADC codes, with a logarithmic count scale and exact
    percentages at 0 and 4095. The preview subtracts the selected reference
@@ -69,6 +80,32 @@ their own copies. Recalibrate if **Nearest** appears, if the temperature
 warning appears (difference over 3 °C), or after a change of conditions.
 Without a matching dark the camera can still record. The UI flags this
 and postprocessing warns that the black pedestal remains.
+
+## Review captures
+
+Open **Review captures** on the touchscreen. A capture is marked
+**Processed** when `raw/<capture>_stack.jpg` exists in the capture root.
+The list and the open capture check for new or replaced stacks once a second.
+
+![Two processed captures with View raw and View stack buttons, followed by two raw-only captures](docs/screenshots/capture-list.png)
+
+**View raw** opens the sensor frames. Use **Frame** to find the subject
+and **Zoom preview position** to move the magnified strip. Frame 22 of
+this CRH2A capture shows the windscreen crossing the sensor. The four
+histograms below the strip show the recorded values for each Bayer phase.
+
+![CRH2A frame 22 with the windscreen enlarged below the full sensor strip and four color histograms](docs/screenshots/raw-frame.webp)
+
+**View stack** fits the whole train on screen. Drag to pan, pinch or scroll
+to zoom, or use **+** and **-**. Double-tap a detail to see it at **1:1**
+and double-tap again to return to **Fit**. Tap **Raw frames** to return to
+the same frame and zoom position.
+
+![All eight cars of CRH2A-4070 in four rows with the central gangways aligned](docs/screenshots/crh2a-stack.webp)
+
+The viewer loads an overview first, then decodes the visible area at higher
+resolution after you stop moving. This lets you inspect stacks larger than
+the GPU's texture limit.
 
 ## Postprocess
 
@@ -114,25 +151,16 @@ subdirectory of that root. Use `--output-dir` to keep a separate copy.
 
 #### Processing from the touchscreen
 
-Open **Review captures**. A capture is marked **Processed** when
-`raw/<capture>_stack.jpg` exists next to the capture directory. Tap
-**View stack** to open it or **View raw** to inspect the sensor frames.
-You can switch between the stack and the same raw frame during review.
-The list and open capture check for new or replaced stacks once a second.
-
-The stack opens fitted to the screen. Drag to pan, pinch or scroll to zoom,
-or use **+** and **-**. Double-tap a detail to see it at **1:1** and
-double-tap again to return to **Fit**. The viewer loads an overview first
-and sharpens the visible area after you stop moving. The full-resolution
-stack can be larger than the GPU's texture limit.
-
-To process a capture, open either view and tap **Postprocess**.
+In [Review captures](#review-captures), tap **Postprocess** from either
+the raw frame or the stack.
 JPEG processing adjusts to the measured noise and highlights. When a capture has
 `speed_constraints.json`, **As annotated** uses its existing cuts. **Pad ends**
 fills the short outer rows. **Justify rows** adjusts the interior sampling
 grid and extends the ends with original background where available. Use
 justification only for physically equal interior spans. Both padding options
 require annotated cuts.
+
+![CUDA postprocessing dialog for the CR400AF-AZ with Justify rows selected](docs/screenshots/cuda-layout.webp)
 
 Tap **Start** to process the whole capture. Progress and **Cancel job** stay
 available from the review and list screens. The job pauses during recording
@@ -304,6 +332,12 @@ For a print layout, choose cuts that give the middle slices similar native
 lengths and leave both end slices shorter. This keeps horizontal scaling
 small and lets the captured background fill the ends.
 
+The 16-car CR400AF-AZ below uses **2 / 3 / 3 / 3 / 3 / 2** cars per row.
+The first three rows show how the extra space ahead of the nose keeps the
+gangways aligned with the cars below.
+
+![Top three rows of the CR400AF-AZ stack with room ahead of the cab and aligned gangways](docs/screenshots/cr400af-az-rows.webp)
+
 With `--justify --justify-padding original`, the end slices use contiguous
 background from outside the annotated cuts. The renderer extends the speed
 spline at a constant speed from each end cut. If the capture ends early, the
@@ -399,6 +433,11 @@ white. The transition widens when there is more detail above the nominal
 white point. Both the full-size and stacked JPEGs use these adjustments.
 The linear DNG keeps its original reconstruction. Older commands containing
 `--low-light` continue to work and get the same automatic processing.
+
+The same CR400AF-AZ cab at 60% zoom shows the result on a dim capture
+at analog gain 20. Look for the small train number below the window band.
+
+![CR400AF-AZ-2314 cab at 60% zoom with red and gold stripes and a legible train number](docs/screenshots/cr400af-az-cab.webp)
 
 ### Explicit neutral reference
 
