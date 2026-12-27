@@ -16,6 +16,9 @@ dependencies = [
     "tqdm>=4.66",
 ]
 
+[dependency-groups]
+cuda = ["pybind11>=2.12"]
+
 [build-system]
 requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"

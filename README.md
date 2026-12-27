@@ -91,6 +91,70 @@ To supply a matching reference for an uncalibrated new recording, pass
 use `--no-dark`. The processor checks capture identity and sensor settings
 and rejects a missing or mismatched declared profile.
 
+### CUDA on the Jetson and desktop
+
+From the repository on a machine with the CUDA build installed, run
+
+```sh
+build/cuda/nectar-postprocess 2026-12-20-08-14-29 --justify --justify-padding original
+build/cuda/nectar-postprocess 2026-12-20-07-00-27 --pad-output-to-equal-widths
+build/cuda/nectar-postprocess 2026-12-20-08-27-49 --pad-output-to-equal-widths
+build/cuda/nectar-postprocess 2026-12-19-08-13-36 --justify --justify-padding original --low-light
+```
+
+The launcher runs `python/postprocess.py --backend cuda` with the Python
+interpreter selected at build time. All existing options work, including
+`--output-dir`. For an unannotated capture, pass just the capture directory.
+Short capture names use `/mnt/dataz/pictures/linescan` where available and
+`~/pictures/linescan` on the Jetson. Final images default to the `raw`
+subdirectory of that root. Use a separate output directory when comparing
+backends to keep existing DNGs and their edit histories in place.
+
+| Backend | Motion estimation | Linear RGB and display rendering |
+| --- | --- | --- |
+| `python` (default for the Python script) | Reference | Reference |
+| `cuda-render` | Reference | CUDA |
+| `cuda` (default for the launcher) | CUDA band correlations, C++ sampling grid, CUDA skew sampling | CUDA |
+
+The native renderer reads Raw16 tiles, subtracts measured dark offsets,
+applies flat-field, column and row corrections, compensates pitch and skew,
+integrates the moving aperture, and fuses the aligned green taps. It recovers
+legacy clipped shadows before quantizing linear camera RGB. A second pass
+handles optional low-light denoising, color, sharpening and sRGB encoding
+for JPEGs. Neighboring samples extend across tile boundaries. Python still
+coordinates the job, estimates calibration and motion models, fits splines
+and annotations with SciPy, and handles metadata, encoding and file replacement.
+Parallel reductions can slightly change the speed fit and thus the precise
+position of sharp edges. Use `--backend cuda-render` for the closest match
+to an earlier Python render. Random edge padding can differ on every run.
+
+This is an offline job. On an 8 GB Jetson, run one job at a time between
+recordings. Both CUDA modes process a batch sequentially and leave raw
+caching to the OS when less than 8 GiB is available. The GPU uses bounded
+tiles, while a full 16-bit print row and JPEG still occupy host RAM.
+
+#### Building the native renderer
+
+Use CMake 3.18 or later, a C++17 compiler, Python development headers and
+the CUDA toolkit. The camera SDK and display libraries are only required
+when building the capture UI. The Orin Nano build uses CUDA 12.6 and
+architecture 87. On the GB10 use CUDA 13 and architecture 121.
+
+```sh
+export PATH=/usr/local/cuda/bin:$PATH
+uv sync --frozen --group cuda
+cmake -S . -B build/cuda -DCMAKE_BUILD_TYPE=Release \
+  -DNECTAR_CAPTURE=OFF -DNECTAR_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=87 \
+  -DPython_EXECUTABLE="$PWD/.venv/bin/python"
+cmake --build build/cuda -j2
+PYTHONPATH=python .venv/bin/python -m unittest -v test_cuda_renderer
+```
+
+For a headless install, the interpreter can instead be a dedicated environment
+with NumPy 2, SciPy, Bottleneck, LZ4, Matplotlib, Pillow, tifffile, tqdm,
+`opencv-python-headless>=4.13` and pybind11. Set `Python_EXECUTABLE` to
+that interpreter. The deployed Jetson uses `build/postenv/bin/python`.
+
 ## Flat-field experiment
 
 Aim at a uniform, diffuse, evenly illuminated target that fills the sensor.
@@ -125,7 +189,7 @@ columns. A slow subject therefore contributes multiple original exposures to
 each full-resolution output pixel.
 
 The first pass reads the raw files sequentially and keeps them in RAM for the
-later passes. The default cache budget is half the available RAM on Linux,
+later passes. The reference cache budget is half the available RAM on Linux,
 shared across simultaneous captures. If the raw files exceed the budget, the
 preview uses lossless LZ4 compression and reads any frames that still do not
 fit from disk. Use `--raw-cache-gib 12` to set a 12 GiB budget or

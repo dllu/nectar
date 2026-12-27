@@ -1,5 +1,17 @@
 cmake_minimum_required(VERSION 3.11)
 project(necta)
+option(NECTAR_CAPTURE "Build the Alkeria camera UI" ON)
+option(NECTAR_CUDA "Build the CUDA postprocessing module" OFF)
+
+if(NECTAR_CUDA)
+    cmake_minimum_required(VERSION 3.18)
+    enable_language(CUDA)
+    add_subdirectory(src/postprocess)
+endif()
+if(NOT NECTAR_CAPTURE)
+    return()
+endif()
+
 set(OpenGL_GL_PREFERENCE GLVND)
 
 find_package(OpenGL REQUIRED)

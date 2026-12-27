@@ -142,6 +142,7 @@ EDGE_PADDING_SAMPLE_COLUMNS = 128
 JUSTIFY_SCALE_SIGMA = 0.04
 JUSTIFY_CUT_SIGMA = 20.0  # Pixels in the Bayer-binned annotation image.
 MAX_CONCURRENT_RENDERS = 2
+BACKENDS = ("python", "cuda", "cuda-render")
 JITTER_RED = 0
 JITTER_GREEN1 = 1
 JITTER_GREEN2 = 2
@@ -725,8 +726,9 @@ def replace_capture_outputs(
     return len(stale_paths), migrated_xmps
 
 
-# linescans = Path("/home/dllu/pictures/linescan")
 linescans = Path("/mnt/dataz/pictures/linescan")
+if not linescans.is_dir() and (Path.home() / "pictures/linescan").is_dir():
+    linescans = Path.home() / "pictures/linescan"
 DEFAULT_OUTPUT_DIR = linescans / "raw"
 
 
@@ -1122,7 +1124,7 @@ def format_contiguous_segments(indices):
     )
 
 
-def default_raw_cache_bytes() -> int:
+def default_raw_cache_bytes(*, cuda=False) -> int:
     """Leave half the available RAM for analysis, rendering, and other work."""
     try:
         available_kib = next(
@@ -1151,6 +1153,10 @@ def default_raw_cache_bytes() -> int:
                 break
     except (OSError, StopIteration):
         pass
+    # On the 8 GB Jetson, let the OS cache the NVMe files in reclaimable
+    # pages. On larger systems avoid repeated reads from network storage.
+    if cuda and available < 8 * 2**30:
+        return 0
     return max(0, available // 2)
 
 
@@ -1406,6 +1412,7 @@ def windowed_cross_correlation(
     structure_mask: np.ndarray | None = None,
     structure_mask_scale: int = 1,
     valid_x_range: tuple[float, float] | None = None,
+    cuda=None,
     show_progress: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Estimate green-plane displacement only where scene evidence exists.
@@ -1625,6 +1632,9 @@ def windowed_cross_correlation(
         output=compact_green2,
     )
 
+    gpu_registration = None
+    if cuda is not None and window_size <= 4096 and margin <= 128:
+        gpu_registration = cuda.native.Registration()
     good_xs = []
     raw_ys = []
     refined_ys = []
@@ -1791,19 +1801,28 @@ def windowed_cross_correlation(
                 corr_half,
                 dtype=np.int64,
             )
-            band_profiles = np.column_stack(
-                [
-                    band_correlations(
-                        feature_2_base[
-                            :,
-                            margin + displacement : margin
-                            + displacement
-                            + window_size,
-                        ]
-                    )
-                    for displacement in candidate_displacements
-                ]
-            )
+            if gpu_registration is None:
+                band_profiles = np.column_stack([
+                    band_correlations(feature_2_base[:, margin + d:margin + d + window_size])
+                    for d in candidate_displacements
+                ])
+            else:
+                global_feature_1 = feature_1 - np.mean(feature_1, axis=1, keepdims=True)
+                gpu_registration.prepare(
+                    weighted_feature_1, global_feature_1, band_weights, safe_support,
+                    feature_2_base,
+                )
+
+                def registered_bands(displacement, count=1):
+                    integer = math.floor(displacement)
+                    stats = gpu_registration.measure(integer, count, displacement - integer, True)
+                    norm = np.sqrt(feature_1_band_energy[:, None] * stats[..., 1])
+                    return np.divide(stats[..., 0], norm, out=np.full_like(norm, np.nan),
+                                     where=norm > 0)
+
+                band_profiles = registered_bands(
+                    candidate_displacements[0], len(candidate_displacements)
+                )
             quality_profiles = np.nan_to_num(band_profiles, nan=-1.0)
             band_peak = np.max(quality_profiles, axis=1)
             band_contrast = band_peak - np.median(quality_profiles, axis=1)
@@ -1850,6 +1869,8 @@ def windowed_cross_correlation(
             diagnostic_profile[1:-1] = consensus_profile
 
             def fractional_registration_objective(displacement: float) -> float:
+                if gpu_registration is not None:
+                    return -trimmed_band_mean(registered_bands(displacement)[:, 0])
                 feature_2 = interpolated_feature_2(displacement)
                 if feature_2 is None:
                     return 1.0
@@ -1875,16 +1896,23 @@ def windowed_cross_correlation(
                 legacy_peak_contrast = legacy_peak_correlation - float(
                     np.median(ncc_profile)
                 )
-                global_feature_1 = feature_1 - np.mean(
-                    feature_1,
-                    axis=1,
-                    keepdims=True,
-                )
+                if gpu_registration is None:
+                    global_feature_1 = feature_1 - np.mean(feature_1, axis=1, keepdims=True)
                 global_feature_1_energy = float(
                     np.sum(np.square(global_feature_1))
                 )
 
                 def legacy_fractional_objective(displacement: float) -> float:
+                    if gpu_registration is not None:
+                        integer = math.floor(displacement)
+                        if integer < 1 - margin or integer > margin - 3:
+                            return 1.0
+                        stats = gpu_registration.measure(
+                            integer, 1, displacement - integer, False
+                        )
+                        dot, energy = stats[:, 0].sum(axis=0)
+                        denominator = math.sqrt(global_feature_1_energy * energy)
+                        return -float(dot) / denominator if denominator > 0 else 1.0
                     feature_2 = interpolated_feature_2(displacement)
                     if feature_2 is None:
                         return 1.0
@@ -2023,6 +2051,7 @@ def measure_speed_at_adaptive_stride(
     downsample_steps,
     max_green_down,
     valid_x_range=None,
+    cuda=None,
     show_progress=True,
 ):
     """Return analysis views for skew and measurements in original Bayer columns."""
@@ -2066,6 +2095,7 @@ def measure_speed_at_adaptive_stride(
             structure_mask=mask,
             structure_mask_scale=2**downsample_steps,
             valid_x_range=bounds,
+            cuda=cuda,
             show_progress=show_progress,
         )
         # Match the signed weighted median used by robust_bspline_fit.
@@ -2367,6 +2397,7 @@ def robust_bspline_fit(
     )
     extrapolated_spline.correlation_x = fit_x.copy()
     extrapolated_spline.correlation_weights = current_weights.copy()
+    extrapolated_spline.log_speed = log_spline
     return extrapolated_spline
 
 
@@ -2765,6 +2796,8 @@ def refine_speed_spline_with_constraints(
         return evaluate(coefficients, values)
 
     refined_spline.equal_width_group_widths = equal_width_group_widths
+    refined_spline.log_speed = speed_log_spline(coefficients)
+    refined_spline.motion_direction = direction
 
     circle_diagnostics, group_diagnostics = _speed_constraint_diagnostics(
         base_spline,
@@ -5247,6 +5280,8 @@ def sample_motion_corrected_chunks(
     chunk_ranges=None,
     outer_padding_width: int | None = None,
     pad_edge=pad_random_edge_columns,
+    cuda=None,
+    raw_origin=0,
     show_progress: bool = True,
 ):
     """Sample aligned camera RGB on the output grid.
@@ -5297,6 +5332,17 @@ def sample_motion_corrected_chunks(
             )
         if not np.any(pitch_offsets):
             pitch_offsets = None
+    if cuda is not None:
+        if not fuse_green or stride_x != 1 or not jitter_protect_scene:
+            raise ValueError("CUDA print sampling requires the full fused grid")
+        yield from cuda.sample(
+            sample_positions, widths, source_width=green1.width, origin=raw_origin,
+            ranges=[(b[0], b[-1] + 1) for b in batches], models=jitter_models,
+            skew=skew, steps=step_scales, pitch=pitch_offsets, row_bias=row_bias,
+            jitter_x0=jitter_x0, stride_y=stride_y, pad_width=outer_padding_width,
+            pad_edge=pad_edge, progress=lambda it, **kw: progress(it, show=show_progress, **kw),
+        )
+        return
     row_step = 2 if pitch_offsets is None else 1
     sensor_rows = np.arange(0, out_height, row_step)
     row_offsets = (sensor_rows - center_y).astype(np.float32)
@@ -5430,6 +5476,7 @@ def pad_with_capture_background(
     jitter_models=None,
     jitter_x0: int = 0,
     row_bias=None,
+    cuda=None,
     show_progress: bool = True,
 ) -> np.ndarray:
     """Extend at native speed and fill any shortfall from the captured edge."""
@@ -5477,6 +5524,7 @@ def pad_with_capture_background(
                 row_bias=row_bias,
                 chunk_ranges=[(first, len(positions))],
                 fuse_green=True,
+                cuda=cuda,
                 show_progress=show_progress,
             )
         )
@@ -5495,6 +5543,9 @@ def sample_skew_corrected_green_chunks(
     stride_y: int = 1,
     max_pix: int = 16384,
     jitter_models=None,
+    cuda=None,
+    raw_origin=0,
+    source_stride=1,
     show_progress: bool = True,
 ):
     """
@@ -5518,6 +5569,14 @@ def sample_skew_corrected_green_chunks(
         return
 
     image_height, image_width = green1.shape
+    if cuda is not None:
+        yield from cuda.sample(
+            sample_positions[::stride_x], widths[::stride_x], source_width=image_width,
+            origin=raw_origin, source_stride=source_stride, green=True, stride_y=stride_y,
+            ranges=[(s, min(len(indices), s + max_pix)) for s in range(0, len(indices), max_pix)],
+            models=jitter_models, progress=lambda it, **kw: progress(it, show=show_progress, **kw),
+        )
+        return
     blocks = _SamplingBlocks(
         image_width,
         ((JITTER_GREEN1, 1, green1), (JITTER_GREEN2, 0, green2)),
@@ -5657,9 +5716,11 @@ def estimate_skew_hough(
         peak_vals = values[peak_idxs]
         order = np.argsort(peak_vals)[::-1]
         selected = []
+        blocked = np.zeros(len(values), dtype=bool)
         for idx in peak_idxs[order]:
-            if all(abs(idx - s) >= min_distance for s in selected):
+            if not blocked[idx]:
                 selected.append(int(idx))
+                blocked[max(0, idx - min_distance + 1):idx + min_distance] = True
         return np.array(selected, dtype=np.int32)
 
     for _chunk_i, chunk in progress(
@@ -5881,6 +5942,7 @@ def render_output_chunk(
     shadow_profile: np.ndarray | None = None,
     recovery_balance: np.ndarray | None = None,
     low_light: bool = False,
+    cuda=None,
 ) -> np.ndarray:
     """Write one full-resolution chunk and return its compact stack preview."""
     # Recover on the native vertical grid, before either file format or any
@@ -5908,11 +5970,17 @@ def render_output_chunk(
         white_balance,
         capture_dir=capture_dir,
     )
-    bgr = render_preview_bgr(
-        camera[::-1], white_balance, p2, p98,
-        flip_output_180=False, neutral_reference=neutral_reference,
-        low_light=low_light,
-    )
+    if cuda is None:
+        bgr = render_preview_bgr(
+            camera[::-1], white_balance, p2, p98,
+            flip_output_180=False, neutral_reference=neutral_reference,
+            low_light=low_light,
+        )
+    else:
+        bgr = cuda.display(
+            camera, white_balance, p2, p98,
+            neutral_reference=neutral_reference, low_light=low_light,
+        )
     write_jpeg(dng_path.with_suffix(".jpg"), bgr, jpeg_exif)
     return bin2to1_rgb_u8(bgr)
 
@@ -5940,6 +6008,7 @@ def process_preview(
     show_progress: bool = True,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
     raw_cache_bytes: int | None = None,
+    backend: str = "python",
     use_speed_constraints: bool = True,
     speed_constraints_file: Path | None = None,
     equal_length_chunks: bool = False,
@@ -6038,8 +6107,10 @@ def process_preview(
     max_green_down = 0
     jitter_black_levels = np.full(4, np.inf, dtype=np.float32)
     jitter_white_levels = np.full(4, -np.inf, dtype=np.float32)
+    if backend not in BACKENDS:
+        raise ValueError(f"unknown postprocessing backend {backend!r}")
     if raw_cache_bytes is None:
-        raw_cache_bytes = default_raw_cache_bytes()
+        raw_cache_bytes = default_raw_cache_bytes(cuda=backend != "python")
     if raw_cache_bytes < 0:
         raise ValueError("raw_cache_bytes must be non-negative")
     scan_width = capture_width if selected is None else int(frame_widths[selected].sum())
@@ -6056,6 +6127,14 @@ def process_preview(
     if flat_field is not None and dark is None:
         raise ValueError("--flat-field requires a measured dark reference")
     factors = read_factors(flat_field, g) if flat_field is not None else None
+    cuda = None
+    if backend != "python":
+        from cuda_renderer import CudaRenderer
+        cuda = CudaRenderer(
+            bins, frame_starts, store, dark, factors,
+            margins=(JITTER_BLACK_MARGIN, JITTER_WHITE_MARGIN_MIN,
+                     JITTER_WHITE_MARGIN_FRACTION, JITTER_MAX_RELATIVE_SIGNAL_CORRECTION),
+        )
 
     def calibrated(raw):
         if dark is None:
@@ -6243,6 +6322,7 @@ def process_preview(
         downsample_steps=downsample_steps,
         max_green_down=max_green_down,
         valid_x_range=valid_correlation_range,
+        cuda=cuda if backend == "cuda" else None,
         show_progress=show_progress,
     )
     del mask_full
@@ -6272,9 +6352,12 @@ def process_preview(
     if show_progress:
         print(g, len(bins), data.shape)
 
-    sample_positions, widths, step_scales = generate_sample_positions(
-        spline, analysis.positions, green1.width
-    )
+    if backend != "cuda":
+        sample_positions, widths, step_scales = generate_sample_positions(
+            spline, analysis.positions, green1.width
+        )
+    else:
+        sample_positions, widths, step_scales = cuda.positions(spline, green1.width)
     step_scales = np.asarray(step_scales, dtype=np.float32)
     # chunk size for sampling
     skew_chunk_size = 4096
@@ -6290,6 +6373,8 @@ def process_preview(
             stride_y=hough_stride,
             max_pix=skew_chunk_size,
             jitter_models=analysis.jitter_models,
+            cuda=cuda if backend == "cuda" else None,
+            raw_origin=processing_x_start, source_stride=analysis.stride,
             show_progress=show_progress,
         ),
         g=g,
@@ -6508,6 +6593,19 @@ def process_preview(
     # temporaries, so six simultaneous renderers remain unnecessarily risky.
     output_dir.mkdir(parents=True, exist_ok=True)
     with _render_slots:
+        if cuda is not None:
+            # The native renderer reads Raw16 directly. Free the analysis
+            # caches before allocating the first full-width 16-bit image.
+            data.cache.clear()
+            data.cached_bytes = 0
+            cuda.flip = flip_output_180
+            if background_channels is not None:
+                background_data.cache.clear()
+                background_data.cached_bytes = 0
+            if shadow_profile is not None and neutral_reference is None:
+                cuda.gap = shadow_profile
+                cuda.balance = white_balance if recovery_balance is None else recovery_balance
+                shadow_profile = None  # Already recovered before quantization.
         pad_edge = pad_random_edge_columns
         if background_channels is not None:
             cuts = local_constraints.cut_positions
@@ -6529,6 +6627,7 @@ def process_preview(
                     # jitter model starts at the padded processing ROI.
                     jitter_models=jitter_models,
                     jitter_x0=processing_x_start,
+                    cuda=cuda,
                     row_bias=row_bias,
                     show_progress=show_progress,
                 )
@@ -6563,6 +6662,7 @@ def process_preview(
                     outer_padding_width=padded_output_width,
                     fuse_green=True,
                     pad_edge=pad_edge,
+                    cuda=cuda, raw_origin=processing_x_start,
                     show_progress=show_progress,
                 ):
                     output_chunk_i = (
@@ -6585,6 +6685,7 @@ def process_preview(
                         shadow_profile=shadow_profile,
                         recovery_balance=recovery_balance,
                         low_light=low_light,
+                        cuda=cuda,
                     )
                     del raw_sampled
                     stack_row = output_chunk_count - 1 - chunk_i if newest_first else chunk_i
@@ -6613,6 +6714,11 @@ def process_preview(
 def _parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="Demosaic, dewarp, and render Alkeria line-scan captures."
+    )
+    parser.add_argument(
+        "--backend", choices=BACKENDS, default="python",
+        help="python (reference), cuda (native registration and rendering), "
+             "or cuda-render (reference geometry with native rendering)",
     )
     parser.add_argument(
         "captures",
@@ -6810,6 +6916,9 @@ def main(argv=None):
             print("skipping directory", candidate)
 
     process_kwargs = {"output_dir": output_dir}
+    if args.backend != "python":
+        process_kwargs["backend"] = args.backend
+        args.max_workers = 1
     if args.flat_field is not None:
         process_kwargs["flat_field"] = args.flat_field.expanduser()
     if args.dark_profile is not None:
@@ -6844,7 +6953,7 @@ def main(argv=None):
         process_kwargs["skew_hough_extents"] = args.skew_hough_extents
     if args.raw_cache_gib is not None or len(dirs) > 1:
         budget = (
-            default_raw_cache_bytes() if args.raw_cache_gib is None
+            default_raw_cache_bytes(cuda=args.backend != "python") if args.raw_cache_gib is None
             else int(args.raw_cache_gib * 2**30)
         )
         workers = max(1, min(len(dirs), args.max_workers))
