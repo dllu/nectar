@@ -39,6 +39,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import row_calibration
 from dark_calibration import dark_for_capture, read_capture_settings
+from flat_field import read_factors
 from image_processing import (
     CAMERA_D65_NEUTRAL,
     COLOR_CORRECTION,
@@ -5948,6 +5949,7 @@ def process_preview(
     vibration_compensation: bool = True,
     calibrate_rows: bool = True,
     dark_profile: Path | None = None,
+    flat_field: Path | None = None,
     subtract_dark: bool = True,
     auto_shadow: bool = True,
     low_light: bool = False,
@@ -6051,17 +6053,28 @@ def process_preview(
         if show_progress:
             print(f"using dark {dark.metadata['dark_id']} at {dark.metadata['temperature_c']} °C")
 
+    if flat_field is not None and dark is None:
+        raise ValueError("--flat-field requires a measured dark reference")
+    factors = read_factors(flat_field, g) if flat_field is not None else None
+
+    def calibrated(raw):
+        if dark is None:
+            return raw
+        corrected = dark.subtract(raw)
+        if factors is not None:
+            pairs = corrected.T.reshape(-1, 2, 4096)
+            pairs *= factors
+        return corrected
+
     def read_frame(path, **kwargs):
-        raw = store.read(path, **kwargs)
-        return raw if dark is None else dark.subtract(raw)
+        return calibrated(store.read(path, **kwargs))
 
     row_samples = []
     for path in progress(scan_bins, desc="scanning raw frames", show=show_progress):
         raw = load_raw_frame(path, rows=4096)
         # Cache the unmodified sensor words, including for the compressed path.
         store.remember(path, raw)
-        if dark is not None:
-            raw = dark.subtract(raw)
+        raw = calibrated(raw)
         if calibrate_rows:
             sample = row_calibration.sample_rows(raw_channels(raw))
             if sample is not None:
@@ -6618,6 +6631,10 @@ def _parse_args(argv=None):
         default=ENABLE_COLUMN_JITTER_CORRECTION,
         help="enable the clipping-aware vertical-stripe correction",
     )
+    parser.add_argument(
+        "--flat-field", type=Path,
+        help="apply a matching lens and sensor response profile from flat_field.py",
+    )
     dark_group = parser.add_mutually_exclusive_group()
     dark_group.add_argument(
         "--dark-profile", type=Path,
@@ -6793,6 +6810,8 @@ def main(argv=None):
             print("skipping directory", candidate)
 
     process_kwargs = {"output_dir": output_dir}
+    if args.flat_field is not None:
+        process_kwargs["flat_field"] = args.flat_field.expanduser()
     if args.dark_profile is not None:
         process_kwargs["dark_profile"] = args.dark_profile.expanduser()
     if args.no_dark:

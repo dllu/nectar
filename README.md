@@ -15,6 +15,99 @@ Some simple programs for capturing images from Alkeria Necta line scan camera.
 2. [imgui](https://github.com/ocornut/imgui) 1.91.9 and above
 3. SDL2
 
+## Capture with a measured dark reference
+
+The Jetson application uses video mode 1 and the 12-bit ADC. It verifies
+zero DSNU (dark offsets), unity PRNU (pixel gains) and unity digital gain
+in volatile camera memory before acquisition. It retains the sensor's
+analog black offset and leaves camera flash alone. Each `imNNNNNN.bin`
+has 256 consecutive pairs of 4096-pixel lines, little-endian Raw16 with
+the 12 useful bits left aligned. Calibration and display processing leave
+these files untouched.
+
+1. Let the camera reach operating temperature. Select a shutter and CDS
+   setting. The default is 100 µs (1000 ticks), CDS on and analog gain 10.
+   The **100 us** button restores that shutter after a slider change.
+   For trains moving at the apparent speeds of the December 2026 examples,
+   100 µs limits motion to roughly two full-resolution pixels. More light
+   or a wider aperture can help keep the shutter short.
+2. Fully cover the lens. Choose **Calibrate dark** and then **Current gain**
+   or **All gains 0-20**. Leave the cap on until the confirmation appears.
+   A sweep covers the selected CDS setting and shutter. Repeat with CDS off
+   if needed. Cancel stops after the current gain and retains completed profiles.
+3. Remove the cap. Check the four live R, G1, G2 and B histograms. Each
+   counts all 4096 ADC codes, with a logarithmic count scale and exact
+   percentages at 0 and 4095. The preview subtracts the selected reference
+   for display. Both histograms and saved files use the original samples.
+   Choose the lowest gain that gives adequate signal while protecting
+   important highlights. The 4095 indicator only measures ADC saturation
+   for new uncorrected captures. Legacy files may saturate at lower codes.
+4. Record as usual. The application keeps profiles in
+   `~/pictures/linescan/.dark/` and copies the selected profile into each
+   recording. Transfer the whole recording directory, including
+   `capture_settings.txt` and `dark_profile.txt`. Metadata includes the
+   read-back settings, camera serial, temperature, profile ID, line-period
+   register, complete block count and lost-frame count. When at least two
+   blocks were saved, `measured_line_period_ns` is the mean host arrival
+   interval per line pair. USB jitter and dropped frames can affect it.
+
+Each dark uses 1,024 line pairs per site and a separate 512-pair check.
+The camera app rejects zeros, site means above 640 native ADC counts
+and validation RMS drift above four counts. A dim light leak can still
+bias a measurement. The library matches serial, analog black offset, CDS
+and analog gain, with fixed 12-bit ADC and unity digital gain. It prefers
+the selected shutter, then the nearest available shutter. A repeat at the
+same settings replaces that library entry. Previous recordings retain
+their own copies. Recalibrate if **Nearest** appears, if the temperature
+warning appears (difference over 3 °C), or after a change of conditions.
+Without a matching dark the camera can still record. The UI flags this
+and postprocessing warns that the black pedestal remains.
+
+## Postprocess
+
+```sh
+uv run python python/postprocess.py /path/to/capture
+```
+
+The old `python/preview.py` command and `import preview` remain available.
+For a new recording with a measured dark, the processor subtracts the
+8,192 site means in signed floating point before motion, jitter, white
+balance, resampling and output. The speed editor and swing tools also
+read the reference. The estimated legacy row and clipped-shadow corrections
+are skipped when using a measured dark. Old recordings follow the original
+pipeline. Applying a new dark to old files would subtract black twice.
+
+Each profile is a text header of `key=value` lines followed by
+`mean_u16 sigma_u16` and 8,192 rows in physical line order. Mean and sample
+standard deviation use stored 16-bit units. Divide by 16 for ADC counts.
+To supply a matching reference for an uncalibrated new recording, pass
+`--dark-profile /path/to/profile.txt`. To inspect the uncorrected data,
+use `--no-dark`. The processor checks capture identity and sensor settings
+and rejects a missing or mismatched declared profile.
+
+## Flat-field experiment
+
+Aim at a uniform, diffuse, evenly illuminated target that fills the sensor.
+Use steady light, focus, aperture and lens position. With a matching dark
+at each gain, record at least four complete blocks for every CDS and gain
+combination to compare. Keep light and exposure fixed across the comparison
+and avoid clipped samples. Check the four plane statistics for temporal
+signal-to-noise, edge falloff and local site variation.
+
+```sh
+uv run python python/flat_field.py /path/to/flat1 /path/to/flat2
+uv run python python/flat_field.py /path/to/flat1 --output lens.npz
+uv run python python/postprocess.py /path/to/capture --flat-field lens.npz
+```
+
+The optional NPZ contains per-site signal and noise in 12-bit counts and
+multipliers for response correction. The processor checks camera and gain
+compatibility and applies the multipliers after dark subtraction. The
+two greens share a target. A common scale caps the largest multiplier at
+one to preserve DNG headroom, so linear values may be lower. The target's
+lighting pattern is part of the reference. Use a new flat after changing
+optics or aperture, and leave this option off for an unverified reference.
+
 ## Previewing slow subjects
 
 Run `python/postprocess.py` as usual. The preview probes the displacement between

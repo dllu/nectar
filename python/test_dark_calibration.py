@@ -72,3 +72,30 @@ class DarkTests(unittest.TestCase):
         self.settings.write_text(self.header.replace("temperature_c=42", "temperature_c=31"))
         with self.assertWarnsRegex(UserWarning, "temperature"):
             self.assertIsNotNone(dark_for_capture(self.directory))
+
+    def test_flat_response_and_saturation(self):
+        import flat_field
+        # Each site has a known response, with different red and blue levels.
+        field = np.tile(np.linspace(8000, 16000, 4096), (2, 1))
+        field[1, ::2] *= 0.8
+        field[0, 1::2] *= 0.7
+        pairs = np.broadcast_to(self.mean + field, (1024, 2, 4096)).astype("<u2")
+        path = self.directory / "im000000.bin"
+        pairs.tofile(path)
+        data = flat_field.measure(self.directory)
+        npz = self.directory / "response.npz"
+        np.savez_compressed(npz, **data)
+        weights = flat_field.read_factors(npz, self.directory)
+        self.assertLessEqual(weights.max(), 1)
+        corrected = data["mean_dn"] * weights
+        for line, phase in flat_field.PLANES.values():
+            self.assertLess(np.ptp(corrected[line, phase::2]), 0.001)
+        self.assertAlmostEqual(corrected[1, 0] / corrected[1, 1], 0.8, places=3)
+        self.settings.write_text(self.header.replace("analog_gain=7", "analog_gain=8"))
+        with self.assertRaisesRegex(ValueError, "analog_gain"):
+            flat_field.read_factors(npz, self.directory)
+        self.settings.write_text(self.header)
+        pairs[5, 0, 300] = 65520
+        pairs.tofile(path)
+        with self.assertRaisesRegex(ValueError, "clipped"):
+            flat_field.measure(self.directory)
