@@ -16,6 +16,7 @@ class ReviewController {
 
     bool mode_is_listing() const;
     void close_capture();
+    void update_job(bool recording);
     void update(std::chrono::steady_clock::time_point now);
     void render_listing();
     void render_review();

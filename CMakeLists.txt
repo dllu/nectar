@@ -55,8 +55,17 @@ add_executable(necta
     src/main.cpp
     src/calibration.cpp
     src/review.cpp
+    src/postprocess_job.cpp
     src/utils.cpp
 )
+if(NECTAR_CUDA)
+    set(default_postprocess "${CMAKE_BINARY_DIR}/nectar-postprocess")
+else()
+    set(default_postprocess "${PROJECT_SOURCE_DIR}/build/cuda/nectar-postprocess")
+endif()
+set(NECTAR_POSTPROCESS "${default_postprocess}" CACHE FILEPATH "CUDA launcher for capture review")
+target_compile_definitions(necta PRIVATE NECTAR_POSTPROCESS="${NECTAR_POSTPROCESS}")
+
 find_library(DW_LIB dw)
 target_link_libraries(necta ${NECTA_LIBRARIES})
 

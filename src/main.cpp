@@ -867,6 +867,7 @@ int main(int argc, char* argv[]) {
         last_save_toggle = now;
         return true;
     };
+    nectar::ReviewController review_controller;
     auto start_capture_session = [&]() {
         if (nc.save.load() || nc.calibrating() || !cam_status.connected ||
             ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
@@ -877,6 +878,7 @@ int main(int argc, char* argv[]) {
         const time_t itt = std::chrono::system_clock::to_time_t(now);
         const auto gt = std::gmtime(&itt);
         ss << nectar::k_capture_root << "/" << std::put_time(gt, "%F-%H-%M-%S");
+        review_controller.update_job(true);
         if (nc.start_saving(ss.str())) {
             recording_started = std::chrono::steady_clock::now();
             output_dir = ss.str();
@@ -888,8 +890,6 @@ int main(int argc, char* argv[]) {
         }
         nc.stop_saving();
     };
-
-    nectar::ReviewController review_controller;
 
     while (!done) {
         SDL_Event event;
@@ -937,6 +937,7 @@ int main(int argc, char* argv[]) {
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoResize);
         const auto now = std::chrono::steady_clock::now();
         jetson.update(now);
+        review_controller.update_job(nc.save.load() || nc.calibrating());
         if (ui_mode == UiMode::Capture) {
             if (nc.save.load() && nc.recording_failed()) nc.stop_saving();
             if (cam_status.connected && !nc.is_capture_running()) {

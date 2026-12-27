@@ -1,4 +1,5 @@
 #include "review.hpp"
+#include "postprocess_job.hpp"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -107,7 +108,73 @@ struct ReviewController::Impl {
         }
     }
 
+    void draw_job() {
+        if (job.capture().empty()) return;
+        if (job.running()) {
+            ImGui::BeginDisabled(job.cancelling());
+            if (ImGui::Button("Cancel job", ImVec2(180, k_slider_track_height))) job.cancel();
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+        }
+        if (job.failed()) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, .5f, .4f, 1));
+        ImGui::TextWrapped("%s   %s", job.capture().c_str(), job.status().c_str());
+        if (job.failed()) ImGui::PopStyleColor();
+    }
+
+    void draw_postprocess() {
+        using Layout = PostprocessJob::Layout;
+        const ImVec2 size(200, k_slider_track_height);
+        if (!job.running() && !bin_files.empty()) {
+            ImGui::SameLine(0, 24);
+            if (ImGui::Button("Postprocess", size)) {
+                low_light = false;
+                layout = Layout::Automatic;
+                std::error_code ec;
+                annotated = fs::is_regular_file(fs::path(selected_capture_path) /
+                                                "speed_constraints.json", ec);
+                ImGui::OpenPopup("CUDA postprocessing");
+            }
+        }
+        if (!job.capture().empty()) {
+            ImGui::SameLine(0, 24);
+            draw_job();
+        }
+        if (!ImGui::BeginPopupModal("CUDA postprocessing", nullptr,
+                                    ImGuiWindowFlags_AlwaysAutoResize)) return;
+        ImGui::Text("Capture %s", selected_capture_name.c_str());
+        ImGui::TextUnformatted("Replaces this capture's DNGs, JPEGs and stack in raw/.");
+        ImGui::Separator();
+        if (annotated) {
+            auto option = [&](Layout choice, const char* label) {
+                if (layout == choice) ImGui::PushStyleColor(ImGuiCol_Button,
+                                                           ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+                const bool clicked = ImGui::Button(label, size);
+                if (layout == choice) ImGui::PopStyleColor();
+                if (clicked) layout = choice;
+            };
+            option(Layout::Automatic, "As annotated");
+            ImGui::SameLine();
+            option(Layout::Pad, "Pad ends");
+            ImGui::SameLine();
+            option(Layout::Justify, "Justify rows");
+            ImGui::TextDisabled("Padding and justification require annotated cuts.");
+            ImGui::TextDisabled("Only justify rows of equal physical length.");
+        } else {
+            ImGui::TextUnformatted("Automatic motion detection and row layout");
+        }
+        draw_large_checkbox_inline("Low light", &low_light);
+        ImGui::Separator();
+        if (ImGui::Button("Back", size)) ImGui::CloseCurrentPopup();
+        ImGui::SameLine();
+        if (ImGui::Button("Start", size)) {
+            job.start(selected_capture_path, layout, low_light);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
     void render_listing() {
+        draw_job();
         ImGui::Text("Captures in %s", nectar::k_capture_root);
         ImGui::Separator();
         ImVec2 child_size = ImGui::GetContentRegionAvail();
@@ -124,7 +191,7 @@ struct ReviewController::Impl {
                     ImGui::TextUnformatted(ts.c_str());
                     ImGui::SameLine();
                     if (ImGui::Button(
-                            "View", ImVec2(120.0f, nectar::k_button_height))) {
+                            "View", ImVec2(160.0f, 55.0f))) {
                         open_capture(entry);
                     }
                     ImGui::Separator();
@@ -143,8 +210,7 @@ struct ReviewController::Impl {
                         bin_files[selected_bin_index].filename().c_str(),
                         selected_bin_index + 1, bin_files.size());
         }
-        ImGui::SameLine(0, 24);
-        ImGui::TextDisabled("%s", selected_capture_path.c_str());
+        draw_postprocess();
         settings.draw();
         ImGui::Separator();
         if (bin_files.empty()) {
@@ -180,7 +246,8 @@ struct ReviewController::Impl {
         for (; it != end; it.increment(ec)) {
             if (ec) break;
             const fs::directory_entry& entry = *it;
-            if (!entry.is_directory() || entry.path().filename() == ".dark") continue;
+            const auto name = entry.path().filename();
+            if (!entry.is_directory(ec) || name == ".dark" || name == "raw") continue;
             CaptureEntry ce;
             ce.path = entry.path();
             ce.name = entry.path().filename().string();
@@ -304,6 +371,10 @@ struct ReviewController::Impl {
     CaptureSettings settings;
     std::string last_error;
 
+    PostprocessJob job;
+    PostprocessJob::Layout layout = PostprocessJob::Layout::Automatic;
+    bool low_light = false;
+    bool annotated = false;
     CapturePreviewer previewer;
 };
 
@@ -321,6 +392,8 @@ bool ReviewController::mode_is_listing() const {
 }
 
 void ReviewController::close_capture() { impl_->close_capture(); }
+
+void ReviewController::update_job(bool recording) { impl_->job.update(recording); }
 
 void ReviewController::update(std::chrono::steady_clock::time_point now) {
     impl_->update(now);

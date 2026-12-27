@@ -71,8 +71,11 @@ and postprocessing warns that the black pedestal remains.
 
 ## Postprocess
 
+Build the [native renderer](#building-the-native-renderer) once on each CUDA
+host. Both the launcher and the Python entry points use this same pipeline.
+
 ```sh
-uv run python python/postprocess.py /path/to/capture
+build/cuda/nectar-postprocess /path/to/capture
 ```
 
 The old `python/preview.py` command and `import preview` remain available.
@@ -102,20 +105,33 @@ build/cuda/nectar-postprocess 2026-12-20-08-27-49 --pad-output-to-equal-widths
 build/cuda/nectar-postprocess 2026-12-19-08-13-36 --justify --justify-padding original --low-light
 ```
 
-The launcher runs `python/postprocess.py --backend cuda` with the Python
-interpreter selected at build time. All existing options work, including
-`--output-dir`. For an unannotated capture, pass just the capture directory.
+The launcher runs `python/postprocess.py` using the interpreter selected at
+build time. For an unannotated capture, pass just the capture directory.
 Short capture names use `/mnt/dataz/pictures/linescan` where available and
 `~/pictures/linescan` on the Jetson. Final images default to the `raw`
-subdirectory of that root. Use a separate output directory when comparing
-backends to keep existing DNGs and their edit histories in place.
+subdirectory of that root. Use `--output-dir` to keep a separate copy.
 
-| Backend | Motion estimation | Linear RGB and display rendering |
-| --- | --- | --- |
-| `python` (default for the Python script) | Reference | Reference |
-| `cuda-render` | Reference | CUDA |
-| `cuda` (default for the launcher) | CUDA band correlations, C++ sampling grid, CUDA skew sampling | CUDA |
+#### Processing from the touchscreen
 
+Open **Review captures**, tap **View** beside a capture, then **Postprocess**.
+Choose **Low light** for the additional JPEG noise filter. When a capture has
+`speed_constraints.json`, **As annotated** uses its existing cuts. **Pad ends**
+fills the short outer rows. **Justify rows** adjusts the interior sampling
+grid and extends the ends with original background where available. Use
+justification only for physically equal interior spans. Both padding options
+require annotated cuts.
+
+Tap **Start** to process the whole capture. Progress and **Cancel job** stay
+available from the review and list screens. The job pauses during recording
+and dark calibration, and resumes afterward. Quitting cancels an active job.
+A successful run replaces this capture's DNGs, JPEGs and stack in `raw/`
+beside the capture directories. Existing XMP edits follow the chunk numbers,
+so check crops and local adjustments after changing cuts.
+
+#### Processing stages
+
+CUDA measures integer and fractional green displacements, C++ integrates
+the fitted log-speed spline, and CUDA samples the green plane for skew.
 The native renderer reads Raw16 tiles, subtracts measured dark offsets,
 applies flat-field, column and row corrections, compensates pitch and skew,
 integrates the moving aperture, and fuses the aligned green taps. It recovers
@@ -124,14 +140,16 @@ handles optional low-light denoising, color, sharpening and sRGB encoding
 for JPEGs. Neighboring samples extend across tile boundaries. Python still
 coordinates the job, estimates calibration and motion models, fits splines
 and annotations with SciPy, and handles metadata, encoding and file replacement.
-Parallel reductions can slightly change the speed fit and thus the precise
-position of sharp edges. Use `--backend cuda-render` for the closest match
-to an earlier Python render. Random edge padding can differ on every run.
+Small floating-point differences in speed estimates can shift the precise
+position of sharp edges. Random edge padding can differ on every run.
 
-This is an offline job. On an 8 GB Jetson, run one job at a time between
-recordings. Both CUDA modes process a batch sequentially and leave raw
-caching to the OS when less than 8 GiB is available. The GPU uses bounded
-tiles, while a full 16-bit print row and JPEG still occupy host RAM.
+Pass `--profile` to print elapsed time and cumulative Raw16 read calls and
+bytes at each stage. The counts include reads served by the operating
+system's page cache. Run one job at a time on the Jetson. A command with
+multiple captures processes them in sequence. One background writer saves
+the DNG while the GPU develops the same pixels, then encodes the row JPEG
+as the next row is sampled. Stack rows use a temporary file with explicit
+writes and a sequential read for the final JPEG encode.
 
 #### Building the native renderer
 
@@ -154,6 +172,10 @@ For a headless install, the interpreter can instead be a dedicated environment
 with NumPy 2, SciPy, Bottleneck, LZ4, Matplotlib, Pillow, tifffile, tqdm,
 `opencv-python-headless>=4.13` and pybind11. Set `Python_EXECUTABLE` to
 that interpreter. The deployed Jetson uses `build/postenv/bin/python`.
+The camera UI can be built separately. It looks for the launcher in
+`build/cuda/` by default, or its own build directory when built with
+`-DNECTAR_CUDA=ON`. Set `-DNECTAR_POSTPROCESS=/absolute/path/to/nectar-postprocess`
+when configuring the camera build to use a different launcher.
 
 ## Flat-field experiment
 
@@ -188,13 +210,14 @@ The fitted step and reconstruction aperture are expressed in original Bayer
 columns. A slow subject therefore contributes multiple original exposures to
 each full-resolution output pixel.
 
-The first pass reads the raw files sequentially and keeps them in RAM for the
-later passes. The reference cache budget is half the available RAM on Linux,
-shared across simultaneous captures. If the raw files exceed the budget, the
-preview uses lossless LZ4 compression and reads any frames that still do not
-fit from disk. Use `--raw-cache-gib 12` to set a 12 GiB budget or
-`--raw-cache-gib 0` to disable the capture-wide cache. Jitter correction and
-rendering use additional working memory.
+The first pass reads Raw16 frames sequentially. It also gathers level and row
+statistics and retains the reduced green image for the stripe mask when the
+bin boundaries align. On Linux the raw cache defaults to a third of available
+memory. If frames exceed this budget, the processor tries lossless LZ4
+compression and rereads uncached frames as needed. Use `--raw-cache-gib 1`
+to set a 1 GiB budget or `--raw-cache-gib 0` to disable the capture-wide
+cache. A small working set still covers adjacent tile overlaps. Allow extra
+memory for analysis, one full-resolution print row, and JPEG buffers.
 
 ## Speed-constraint annotations
 
