@@ -350,17 +350,19 @@ objects you want to omit.
 Output orientation follows the camera mounting date: captures before 2026 are
 not rotated, while captures from 2026 onward are rotated 180 degrees. Override
 the automatic choice with `--flip-output-180` or `--no-flip-output-180`.
-The half-resolution `_stack.jpg` places the earliest part of the capture on
-top. Full-resolution JPEGs and DNGs are numbered from left to right so they
+The `_stack.jpg` places the earliest part of the capture on top. It uses
+half resolution by default. For 32 or more prints, the stack shrinks further
+to stay within the JPEG encoder's 65,500-pixel limit.
+Full-resolution JPEGs and DNGs are numbered from left to right so they
 can be concatenated horizontally in filename order.
 
 Each capture is rendered into a temporary staging directory. Only after the
 complete DNG/JPEG set and stack preview succeed does `postprocess.py` replace that
 capture's prior outputs, including chunks that no longer exist. Existing
-Darktable `.dng.xmp` sidecars are carried forward by `NECTA` chunk number and
-renamed for the new DNG hash; if several sidecars exist for one chunk, the most
-recently modified one is used. Choose a separate `--output-dir` when an older
-render needs to be preserved.
+Darktable `.dng.xmp` and RawPuppy `.dng.rawpuppy.xmp` sidecars are carried
+forward by `NECTA` chunk number and renamed for the new DNG hash. Each editor
+keeps its most recently modified sidecar per chunk. Choose a separate
+`--output-dir` to preserve an older render.
 
 ## Color and linear DNGs
 
@@ -421,12 +423,24 @@ how the noise variance changes with signal. A matching lens-cap profile
 supplies the read noise when available.
 
 One noise estimate covers the entire train. The processor accounts for
-green fusion and the typical resampling aperture, then adjusts smoothing
-locally. It compares measured noise with the variation in each 21 by 7
-window and estimates how visible the grain will be after white balance and
-exposure. It applies less smoothing at sharp edges and in clean areas.
-The model is approximate, particularly where channels clipped or where
-very little of the image has a smooth surface.
+green fusion and the typical resampling aperture. A local Wiener filter
+compares measured noise with the variation in each 21 by 7 window and
+estimates how visible the grain will be after white balance and exposure.
+
+CUDA then uses **same-row non-local means**. A stationary line scanner
+sees repeated windows, doors and background stripes at the same height.
+For each horizontal scanline of a print, CUDA sorts patches from the
+Wiener estimate by brightness in noise-adjusted camera units. It compares
+up to 32 neighbors on either side in that ordering, even if their positions
+are thousands of columns apart. Nine RGB samples spread over a 9 by 5
+area distinguish edges and colors. Only centers on the same scanline
+contribute original linear RGB samples to the weighted average.
+
+Where matches are poor, the average disagrees strongly with the original
+pixel, or little noise is visible, the processor stays close to the local
+estimate. The search is approximate and stays within each print. The noise
+model is less reliable where channels clipped or where very little of the
+image has a smooth surface. See the [capture comparisons and timings](python/experimental-docs/2026-12-27-row-nlm.md).
 
 The 98th and 99.9th percentiles determine how gradually highlights approach
 white. The transition widens when there is more detail above the nominal

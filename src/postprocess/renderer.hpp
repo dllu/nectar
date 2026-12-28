@@ -34,6 +34,8 @@ struct Tile {
 struct Display {
     int width, height;
     const uint16_t* rgb;
+    enum class Denoise { Off, Wiener, NLM };
+    Denoise denoise = Denoise::NLM;
     float balance[3], matrix[9], black, range;
     float gaussian1[5], gaussian2[9];
     // Linear-camera variance = read_variance + shot * level.

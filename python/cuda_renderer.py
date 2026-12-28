@@ -37,7 +37,7 @@ class CudaRenderer:
     HEIGHT = 4096
     TILE = 512
     DISPLAY_ROWS = 64
-    DISPLAY_COLUMNS = 6144
+    DISPLAY_PIXELS = 3 * 1024 * 1024
 
     def __init__(self, bins, starts, store, dark, factors, *, margins):
         self.native = native_module()
@@ -171,9 +171,16 @@ class CudaRenderer:
             yield chunk, dest
             del out, dest
 
-    def display(self, camera, balance, profile, *, neutral_reference):
-        """Develop the oriented DNG samples without altering the linear image."""
+    def display(self, camera, balance, profile, *, neutral_reference, denoise="nlm"):
+        """Develop oriented DNG samples. Off and Wiener modes are comparison controls."""
+        # Keep the full row searchable. Sharpening needs eight rows of
+        # context, the two Wiener passes six, and the patch two more.
+        halos = {"off": 8, "wiener": 14, "nlm": 16}
+        if denoise not in halos:
+            raise ValueError("denoise must be off, wiener or nlm")
+        halo = halos[denoise]
         opts = dict(
+            denoise=denoise,
             balance=floats(balance), matrix=floats(COLOR_CORRECTION),
             gaussian1=floats(cv2.getGaussianKernel(9, 1)[4:]),
             gaussian2=floats(cv2.getGaussianKernel(17, 2)[8:]),
@@ -187,17 +194,19 @@ class CudaRenderer:
             anchor, end = ref.shadow_range or (0, 0)
             opts.update(neutral=floats(ref.neutral), lift=floats(ref.lift),
                         threshold=ref.shadow_chroma_threshold, anchor=anchor, end=end)
-        # Radius 8 for sharpening plus both 21x7 Wiener passes. Limit
-        # contiguous device allocations even on the widest print rows.
-        halo_y, halo_x = 14, 28
         bgr = np.empty(camera.shape, np.uint8)
-        for y in range(0, len(camera), self.DISPLAY_ROWS):
-            end = min(y + self.DISPLAY_ROWS, len(camera))
-            top = max(0, y - halo_y)
-            for x in range(0, camera.shape[1], self.DISPLAY_COLUMNS):
-                stop = min(x + self.DISPLAY_COLUMNS, camera.shape[1])
-                left = max(0, x - halo_x)
-                tile = camera[top:end + halo_y, left:stop + halo_x]
-                developed = self.device.display(np.ascontiguousarray(tile), opts)
-                bgr[y:end, x:stop] = developed[y - top:end - top, x - left:stop - left]
+        if not camera.size:
+            return bgr
+        budget = self.DISPLAY_PIXELS // camera.shape[1]
+        rows = min(self.DISPLAY_ROWS, max(1, budget - 2 * halo))
+        # Start with a full strip so the workspace only grows once.
+        y = 0
+        while y < len(camera):
+            top = max(0, y - halo)
+            bottom = min(top + rows + 2 * halo, len(camera))
+            end = bottom if bottom == len(camera) else bottom - halo
+            tile = np.ascontiguousarray(camera[top:bottom])
+            developed = self.device.display(tile, opts)
+            bgr[y:end] = developed[y - top:end - top]
+            y = end
         return bgr

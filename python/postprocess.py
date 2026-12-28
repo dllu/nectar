@@ -276,6 +276,9 @@ def write_jpeg(path: Path, bgr: np.ndarray, exif: np.ndarray) -> None:
 class DiskBackedStackPreview:
     """Incrementally assemble a vertical stack without retaining it in RAM."""
 
+    # libjpeg limits each dimension, including the combined height of a stack.
+    JPEG_LIMIT = 65500
+
     def __init__(
         self,
         directory: Path,
@@ -328,14 +331,19 @@ class DiskBackedStackPreview:
             # TemporaryFile is unlinked immediately on Unix, so even a killed
             # batch does not leave multi-gigabyte staging files behind.
             self._file = tempfile.TemporaryFile(dir=self.directory)
-            stack_width = (
+            self._padded_width = (
                 int(np.max(self._expected_widths))
                 if self._expected_widths is not None
                 else chunk.shape[1]
             )
+            longest = max(self._padded_width, self.chunk_count * chunk.shape[0])
+            divisor = math.ceil(longest / self.JPEG_LIMIT)
+            height = chunk.shape[0] // divisor
+            if not height:
+                raise ValueError("too many chunks for a JPEG stack")
             self._shape = (
-                self.chunk_count * chunk.shape[0],
-                stack_width,
+                self.chunk_count * height,
+                max(1, self._padded_width // divisor),
                 chunk.shape[2],
             )
         elif (
@@ -352,9 +360,12 @@ class DiskBackedStackPreview:
 
         # A single write per row group, even when the camera orientation
         # requires the groups to be produced in reverse order.
-        extra = self._shape[1] - chunk.shape[1]
+        extra = self._padded_width - chunk.shape[1]
         if extra:
             chunk = np.pad(chunk, ((0, 0), (extra // 2, extra - extra // 2), (0, 0)))
+        height = self._shape[0] // self.chunk_count
+        if height != chunk.shape[0]:
+            chunk = cv2.resize(chunk, (self._shape[1], height), interpolation=cv2.INTER_AREA)
         self._file.seek(index * chunk.nbytes)
         np.ascontiguousarray(chunk).tofile(self._file)
         self._written[index] = True
@@ -525,7 +536,7 @@ def _capture_output_match(
     return re.fullmatch(
         rf"{re.escape(capture_timestamp)}_NECTA(?P<chunk>\d{{4,}})_"
         r"(?P<digest>[0-9a-f]{40})"
-        r"(?P<suffix>\.dng(?:\.xmp)?|\.jpg)",
+        r"(?P<suffix>\.dng(?P<sidecar>(?:\.rawpuppy)?\.xmp)?|\.jpg)",
         path.name,
         flags=re.IGNORECASE,
     )
@@ -603,13 +614,15 @@ def _stage_existing_xmp_sidecars(
     capture_timestamp: str,
     new_outputs: dict[int, tuple[Path, Path, str]],
 ) -> int:
-    candidates: dict[int, list[tuple[int, str, Path, str]]] = {}
+    candidates: dict[tuple[int, str], list[tuple[int, str, Path, str]]] = {}
     for path in _capture_output_files(output_dir, capture_timestamp):
         match = _capture_output_match(path, capture_timestamp)
-        if match is None or match.group("suffix").lower() != ".dng.xmp":
+        if match is None or not match.group("sidecar"):
             continue
         chunk = int(match.group("chunk"))
-        candidates.setdefault(chunk, []).append(
+        # Darktable and RawPuppy edits for one print are independent.
+        suffix = match.group("sidecar").lower()
+        candidates.setdefault((chunk, suffix), []).append(
             (
                 path.stat().st_mtime_ns,
                 path.name,
@@ -619,7 +632,7 @@ def _stage_existing_xmp_sidecars(
         )
 
     migrated = 0
-    for chunk, sidecars in candidates.items():
+    for (chunk, suffix), sidecars in candidates.items():
         if chunk not in new_outputs:
             continue
         _mtime, _name, source_path, old_digest = max(sidecars)
@@ -629,11 +642,11 @@ def _stage_existing_xmp_sidecars(
                 f"carrying forward newest {source_path.name}"
             )
         new_dng_path, _jpeg_path, new_digest = new_outputs[chunk]
-        destination_path = staging_dir / f"{new_dng_path.name}.xmp"
+        destination_path = staging_dir / f"{new_dng_path.name}{suffix}"
         shutil.copy2(source_path, destination_path)
 
         contents = destination_path.read_bytes()
-        old_dng_name = source_path.name[: -len(".xmp")]
+        old_dng_name = source_path.name[: -len(suffix)]
         updated = contents.replace(
             old_dng_name.encode("utf-8"),
             new_dng_path.name.encode("utf-8"),

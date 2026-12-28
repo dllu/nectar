@@ -105,6 +105,13 @@ Array<uint8_t> display(Renderer& renderer, Array<uint16_t> camera, const py::dic
     d.height = camera.shape(0);
     d.width = camera.shape(1);
     d.rgb = camera.data();
+    if (opts.contains("denoise")) {
+        using Mode = nectar::Display::Denoise;
+        auto mode = opts["denoise"].cast<std::string>();
+        if (mode == "off") d.denoise = Mode::Off;
+        else if (mode == "wiener") d.denoise = Mode::Wiener;
+        else require(mode == "nlm", "invalid denoising mode");
+    }
     read(opts, "balance", d.balance);
     read(opts, "matrix", d.matrix);
     read(opts, "gaussian1", d.gaussian1);

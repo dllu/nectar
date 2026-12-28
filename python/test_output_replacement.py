@@ -153,6 +153,23 @@ class OutputReplacementTest(unittest.TestCase):
             self.assertEqual(old_stack.read_bytes(), b"old stack")
             self.assertTrue(incomplete_dng.is_file())
 
+    def test_rawpuppy_and_darktable_edits_survive_independently(self):
+        with TemporaryDirectory() as root:
+            output_dir = Path(root)
+            staging_dir = output_dir / "staging"
+            staging_dir.mkdir()
+            old, _ = write_chunk(output_dir, 0, "a" * 40)
+            new, _ = write_chunk(staging_dir, 0, "b" * 40)
+            write_stack(staging_dir)
+            for suffix in (".xmp", ".rawpuppy.xmp"):
+                (output_dir / (old.name + suffix)).write_text(f"{suffix} {old.name}")
+            _, migrated = preview.replace_capture_outputs(output_dir, staging_dir, CAPTURE)
+            self.assertEqual(migrated, 2)
+            for suffix in (".xmp", ".rawpuppy.xmp"):
+                path = output_dir / (new.name + suffix)
+                self.assertEqual(path.read_text(), f"{suffix} {new.name}")
+                self.assertFalse((output_dir / (old.name + suffix)).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

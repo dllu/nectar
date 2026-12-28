@@ -117,7 +117,7 @@ class CudaRendererTest(unittest.TestCase):
 
     def test_display_strips(self):
         gpu = self.renderer()
-        gpu.DISPLAY_COLUMNS = 141
+        gpu.DISPLAY_PIXELS = 51 * 823
         balance = np.array([1.2, 1, 0.8], dtype=np.float32)
         camera = self.rng.integers(0, 18000, (157, 823, 3), dtype=np.uint16)
         neutral = p.NeutralReference.from_shadow(
@@ -127,11 +127,11 @@ class CudaRendererTest(unittest.TestCase):
         profile = p.DisplayProfile(100, 15000, (6, 3, 5), (4900, 4761, 3844), 0.22)
         for ref in (None, neutral):
             kwargs = dict(neutral_reference=ref)
-            expected = self.renderer().display(camera, balance, profile, **kwargs)
+            whole = self.renderer()
+            whole.DISPLAY_ROWS = len(camera)
+            expected = whole.display(camera, balance, profile, **kwargs)
             got = gpu.display(camera, balance, profile, **kwargs)
-            delta = np.abs(got.astype(int) - expected)
-            self.assertLessEqual(delta.max(), 1)
-            self.assertLess(delta.mean(), 0.001)
+            np.testing.assert_array_equal(got, expected)
 
     def test_spline_steps_and_extrapolation(self):
         knots = np.array([60, 900, 1400, 1850], dtype=float)

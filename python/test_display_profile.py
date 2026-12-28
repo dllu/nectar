@@ -107,12 +107,13 @@ class DisplayProfileTest(unittest.TestCase):
 
         np.testing.assert_allclose(develop(1), develop(4), rtol=0, atol=1)
 
-    def test_cuda_matches_average_of_local_noise_predictions(self):
-        # Compare two independent box filters with the fused CUDA kernels.
+    def test_cuda_matches_row_patch_reference(self):
+        # Small enough to form all pairwise distances for one row at a time.
         rng = np.random.default_rng(82)
-        camera = rng.normal(2000, 110, (83, 197, 3)).astype(np.uint16)
+        camera = rng.normal(2000, 110, (45, 135, 3)).astype(np.uint16)
         camera[:, 56:75] += 3500
         camera[36:40] += 1000
+        camera[18, 28] = (2000, 2500, 2000)  # Isolated mark on a flat surface.
         pixels = camera.astype("f")
         profile = DisplayProfile(0, 12000, (4, 2, 5), (3600, 4200, 3700))
         balance = np.float32([1.3, 1, 0.9])
@@ -125,18 +126,98 @@ class DisplayProfileTest(unittest.TestCase):
         noise = level * np.float32(profile.shot) + np.float32(profile.read_variance)
         floor = (2 * 1.25 / 255) ** 2 * level * profile.white / balance
         weight = np.minimum(0.88, noise / (np.maximum(noise, var) + floor))
-        filtered = pixels + mean(weight * level) - pixels * mean(weight)
+        pilot = pixels + mean(weight * level) - pixels * mean(weight)
+
+        read = np.float32(profile.read_variance)
+        noise = pilot * np.float32(profile.shot) + read
+        floor = (2 * 1.25 / 255) ** 2 * pilot * profile.white / balance
+        guide = 2 * pilot / (np.sqrt(noise) + np.sqrt(read))
+        padded = np.pad(guide, ((2, 2), (4, 4), (0, 0)), mode="reflect")
+        patches = np.lib.stride_tricks.sliding_window_view(
+            padded, (5, 9), axis=(0, 1)
+        )[..., ::2, ::4]
+        filtered = np.empty_like(pilot)
+        for y, row in enumerate(patches):
+            features = row.reshape(len(row), -1)
+            ranks = np.argsort(np.argsort(features.sum(axis=1), kind="stable"))
+            gaps = np.abs(ranks[:, None] - ranks)
+            distances = ((features[:, None] - features) ** 2).sum(axis=2)
+            weights = np.exp(-distances / 16) * ((gaps > 0) & (gaps <= 32))
+            mass = weights.sum(axis=1, keepdims=True)
+            estimate = (weights @ pixels[y] + 2 * pilot[y]) / (mass + 2)
+            residual = np.abs(pixels[y] - estimate) / np.sqrt(noise[y])
+            t = np.clip(residual.max(axis=1, keepdims=True) - 3, 0, 1)
+            blend = (1 - t**2 * (3 - 2 * t)) * noise[y] / (noise[y] + floor[y])
+            filtered[y] = pilot[y] + blend * (estimate - pilot[y])
         gpu = renderer()
-        result = gpu.display(camera, balance, profile, neutral_reference=None)
-        expected = gpu.display(
-            np.uint16(np.rint(filtered)),
-            balance,
-            DisplayProfile(0, 12000),
-            neutral_reference=None,
+        for mode, reference in (("wiener", pilot), ("nlm", filtered)):
+            with self.subTest(mode=mode):
+                result = gpu.display(
+                    camera, balance, profile, neutral_reference=None, denoise=mode
+                )
+                expected = gpu.display(
+                    np.uint16(np.rint(reference)), balance, profile,
+                    neutral_reference=None, denoise="off",
+                )
+                delta = np.abs(result.astype(int) - expected)
+                self.assertLessEqual(delta.max(), 1)
+                self.assertLess(delta.mean(), 0.06)
+
+    def test_denoising_controls_preserve_color_and_shoulder(self):
+        gpu = renderer()
+        camera = np.random.default_rng(28).integers(
+            0, 24000, size=(98, 102, 3), dtype=np.uint16
         )
-        delta = np.abs(result.astype(int) - expected)
-        self.assertLessEqual(delta.max(), 1)
-        self.assertLess(delta.mean(), 0.06)
+        settings = dict(balance=np.float32([1.1, 1, 0.9]), neutral_reference=None)
+        noisy = DisplayProfile(200, 18000, (5, 2, 3), (1000, 3000, 5000), 0.22)
+        clean = DisplayProfile(200, 18000, shoulder=0.22)
+        np.testing.assert_array_equal(
+            gpu.display(camera, profile=noisy, denoise="off", **settings),
+            gpu.display(camera, profile=clean, **settings),
+        )
+        with self.assertRaises(ValueError):
+            gpu.display(camera, profile=noisy, denoise="unknown", **settings)
+
+    def test_patch_library_spans_the_full_row(self):
+        gpu = renderer()
+        profile = DisplayProfile(0, 12000, read_variance=(10000,) * 3)
+        camera = np.full((20, 8600, 3), 1500, np.uint16)
+        camera[:, 18] = camera[:, 6396::60] = 3500
+        camera[:, 22] = 5000
+
+        def develop(offset):
+            # Only distant copies of the two-line motif change.
+            camera[:, 6400::60] = 5000 + offset
+            result = gpu.display(camera, np.ones(3), profile, neutral_reference=None)
+            return result[10, 22].astype(int)
+
+        self.assertTrue(np.all(develop(100) > develop(-100)))
+
+    def test_constant_strips_smaller_than_the_search_window(self):
+        gpu = renderer()
+        profile = DisplayProfile(0, 12000, read_variance=(10000,) * 3)
+        for shape in ((1, 1), (1, 17), (5, 2), (3, 33)):
+            with self.subTest(shape=shape):
+                camera = np.full((*shape, 3), 2345, np.uint16)
+                got = gpu.display(camera, np.ones(3), profile, neutral_reference=None)
+                expected = gpu.display(
+                    camera, np.ones(3), DisplayProfile(0, 12000), neutral_reference=None
+                )
+                np.testing.assert_array_equal(got, expected)
+
+    def test_denoises_horizontal_stripes_without_mixing_heights(self):
+        gpu = renderer()
+        rng = np.random.default_rng(47)
+        levels = np.where(np.arange(31) % 2, 3500, 2000)[:, None, None]
+        camera = rng.normal(levels, 100, (31, 2048, 3)).astype(np.uint16)
+
+        def develop(variance):
+            profile = DisplayProfile(0, 12000, read_variance=(variance,) * 3)
+            return gpu.display(camera, np.ones(3), profile, neutral_reference=None)
+
+        original, filtered = develop(0), develop(100**2)
+        self.assertLess(filtered.std(axis=1).mean(), 0.7 * original.std(axis=1).mean())
+        np.testing.assert_allclose(filtered.mean(axis=1), original.mean(axis=1), atol=1.5)
 
 
 if __name__ == "__main__":

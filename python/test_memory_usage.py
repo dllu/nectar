@@ -272,6 +272,22 @@ class MemoryEfficientHelpersTest(unittest.TestCase):
 
         self.assertEqual(decoded.shape, chunk.shape)
 
+    def test_oversize_stack_scales_each_chunk_before_encoding(self):
+        # At half resolution 32 prints would give a 65,536-pixel JPEG.
+        widths = [8, 16] * 16
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "stack.jpg"
+            with preview.DiskBackedStackPreview(
+                Path(directory), len(widths), chunk_widths=widths
+            ) as stack:
+                for i in reversed(range(len(widths))):
+                    stack.add_chunk(i, np.full((2048, widths[i], 3), 6 * i, np.uint8))
+                stack.write(path, preview.build_jpeg_exif(None, None))
+            decoded = preview.cv2.imread(str(path))
+        self.assertEqual(decoded.shape, (32 * 1024, 8, 3))
+        np.testing.assert_allclose(decoded[512::1024, 4, 0], np.arange(32) * 6, atol=1)
+        np.testing.assert_allclose(decoded[512::2048, 0, 0], 0, atol=1)
+
 
 if __name__ == "__main__":
     unittest.main()
