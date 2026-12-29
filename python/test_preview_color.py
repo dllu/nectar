@@ -65,6 +65,43 @@ class PreviewColorTest(unittest.TestCase):
             self.assertEqual(values[0], 0)
             self.assertTrue(np.all(values[:-1] < values[1:]))
 
+    def test_dng_shares_one_linear_denoising_pass_with_both_jpeg_sizes(self):
+        rng = np.random.default_rng(17)
+        raw = rng.normal([2200, 2700, 1600], 105, (140, 320, 3)).astype(np.uint16)
+        raw[:32, :48] = [65535, 0, 34000]
+        balance = np.float32([1.25, 1, 1.55])
+        profile = DisplayProfile(100, 12000, read_variance=(105**2,) * 3, shoulder=0.2)
+        gpu = renderer()
+        exif = preview.build_jpeg_exif(None, None)
+        with TemporaryDirectory() as root:
+            directory = Path(root)
+            for flip in (False, True):
+                original = raw[:, ::-1] if flip else raw[::-1]
+                jpeg = gpu.display(original, balance, profile, neutral_reference=None)
+                preview.write_jpeg(directory / "expected.jpg", jpeg, exif)
+
+                def export(label, **options):
+                    prefix = f"row-{flip}-{label}"
+                    small = render_row(
+                        raw.copy(), output_dir=directory, name_prefix=prefix, white_balance=balance,
+                        display=profile, capture_dir=directory, jpeg_exif=exif,
+                        flip_output_180=flip, cuda=gpu, **options,
+                    )
+                    dng, = directory.glob(f"{prefix}_*.dng")
+                    self.assertEqual(dng.with_suffix(".jpg").read_bytes(),
+                                     (directory / "expected.jpg").read_bytes())
+                    np.testing.assert_array_equal(small, preview.bin2to1_rgb_u8(jpeg))
+                    return tifffile.imread(dng)
+
+                np.testing.assert_array_equal(export("unfiltered", denoise_dng=False), original)
+                stored = export("default")
+                native = stored[:, ::-1] if flip else stored[::-1]
+                np.testing.assert_array_equal(native[:12, :16], raw[:12, :16])
+                background = native[48:, 64:].astype(float)
+                self.assertLess(background.std(axis=(0, 1)).max(), 50)
+                np.testing.assert_allclose(background.mean(axis=(0, 1)),
+                                           [2200, 2700, 1600], atol=2)
+
     def test_shadow_profile_requires_both_phase_gap_and_consistent_blue_loss(self):
         odd = np.full((256, 32), 2500, np.uint16)
         even = odd.copy()
@@ -182,7 +219,8 @@ class PreviewColorTest(unittest.TestCase):
             self.assertGreater(stored[0, 0, 2], 170)
             self.assertLess(stored[0, 0, 2], 1440)
             rgb = renderer().display(
-                stored, wb, DisplayProfile(0, 6000, shot=(6, 3, 5)), neutral_reference=None
+                stored, wb, DisplayProfile(0, 6000, shot=(6, 3, 5)), neutral_reference=None,
+                denoise="off",
             )
             preview.write_jpeg(path / "check.jpg", rgb, exif)
             self.assertEqual(dng.with_suffix(".jpg").read_bytes(), (path / "check.jpg").read_bytes())

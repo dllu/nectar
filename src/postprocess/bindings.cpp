@@ -97,7 +97,8 @@ py::array render(Renderer& renderer, Array<uint16_t> raw, Array<double> grid,
     return out;
 }
 
-Array<uint8_t> display(Renderer& renderer, Array<uint16_t> camera, const py::dict& opts) {
+Array<uint8_t> display(Renderer& renderer, Array<uint16_t> camera, const py::dict& opts,
+                       bool denoise_in_place) {
     require(camera.ndim() == 3 && camera.shape(2) == 3 &&
                 camera.shape(0) > 0 && camera.shape(1) > 0 &&
                 camera.size() <= 32 * 1024 * 1024, "invalid display strip");
@@ -130,7 +131,7 @@ Array<uint8_t> display(Renderer& renderer, Array<uint16_t> camera, const py::dic
         d.end = opts["end"].cast<float>();
     }
     Array<uint8_t> out({d.height, d.width, 3});
-    renderer.display(d, out.mutable_data());
+    renderer.display(d, out.mutable_data(), denoise_in_place ? camera.mutable_data() : nullptr);
     return out;
 }
 
@@ -168,7 +169,8 @@ PYBIND11_MODULE(_nectar_cuda, m) {
     py::class_<Renderer>(m, "Renderer")
         .def(py::init<>())
         .def("render", &render)
-        .def("display", &display);
+        .def("display", &display, py::arg("camera").noconvert(), py::arg("options"),
+             py::arg("denoise_in_place") = false);
     m.def("positions", &positions);
     using nectar::Registration;
     py::class_<Registration>(m, "Registration")

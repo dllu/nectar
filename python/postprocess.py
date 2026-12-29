@@ -5220,8 +5220,6 @@ class RowWriter:
             self.jpeg = None
 
     def start_dng(self, directory, prefix, camera, balance, capture_dir):
-        # Drop the preceding full-size JPEG input before allocating the next.
-        self.finish()
         return self.pool.submit(
             write_hashed_linear_dng, directory, prefix, camera[::-1], balance,
             capture_dir=capture_dir,
@@ -5243,18 +5241,25 @@ def render_output_chunk(
     jpeg_exif: np.ndarray,
     flip_output_180: bool,
     neutral_reference: NeutralReference | None = None,
+    denoise_dng: bool = True,
     cuda,
     writer: RowWriter,
 ) -> np.ndarray:
-    """Write one full-resolution chunk and return its compact stack preview."""
+    """Consume a full-resolution chunk, reusing its storage for the linear DNG."""
+    # Release the preceding JPEG buffer before developing this row.
+    writer.finish()
     # Sensor corrections including shadow recovery precede quantization.
     camera = camera_rgb_u16(raw_sampled[:, ::-1] if flip_output_180 else raw_sampled[::-1])
-    dng = writer.start_dng(output_dir, name_prefix, camera, white_balance, capture_dir)
+    if denoise_dng and not camera.flags.writeable:
+        camera = camera.copy()
     bgr = cuda.display(
         camera, white_balance, display, neutral_reference=neutral_reference,
+        denoise_in_place=denoise_dng,
     )
+    dng = writer.start_dng(output_dir, name_prefix, camera, white_balance, capture_dir)
+    preview = bin2to1_rgb_u8(bgr)
     writer.start_jpeg(dng, bgr, jpeg_exif)
-    return bin2to1_rgb_u8(bgr)
+    return preview
 
 
 def _scan_frame_levels(raw, downsample_steps, measure_jitter):
@@ -5293,6 +5298,7 @@ def process_preview(
     flat_field: Path | None = None,
     subtract_dark: bool = True,
     auto_shadow: bool = True,
+    denoise_dng: bool = True,
     vibration_rows: int = DEFAULT_GROUND_ROWS,
     flip_output_180: bool | None = FLIP_OUTPUT_180,
     skew_hough_extents: tuple[float, float] = DEFAULT_SKEW_HOUGH_EXTENTS,
@@ -5932,7 +5938,7 @@ def process_preview(
         pad_edge = pad_original
     display = display.resampled(widths)
     if show_progress:
-        print("JPEG shot slopes", np.round(display.shot, 2),
+        print("Resampled shot slopes", np.round(display.shot, 2),
               "read sigma", np.round(np.sqrt(display.read_variance), 1),
               f"highlight shoulder {display.shoulder:.3f}")
     phase(f"Rendering row 1 of {output_chunk_count}")
@@ -5980,6 +5986,7 @@ def process_preview(
                     jpeg_exif=jpeg_exif,
                     flip_output_180=flip_output_180,
                     neutral_reference=neutral_reference,
+                    denoise_dng=denoise_dng,
                     cuda=cuda,
                 )
                 del raw_sampled
@@ -6060,6 +6067,12 @@ def _parse_args(argv=None):
         action=argparse.BooleanOptionalAction,
         default=True,
         help="recover lost shadow channels in linear DNGs and JPEGs from the green readout gap",
+    )
+    parser.add_argument(
+        "--denoise-dng",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="store denoised linear samples in DNGs (default on, JPEGs always denoised)",
     )
     parser.add_argument(
         "--vibration-compensation",
@@ -6223,6 +6236,8 @@ def main(argv=None):
         process_kwargs["calibrate_rows"] = False
     if not args.auto_shadow:
         process_kwargs["auto_shadow"] = False
+    if not args.denoise_dng:
+        process_kwargs["denoise_dng"] = False
     if not args.vibration_compensation:
         process_kwargs["vibration_compensation"] = False
     if args.vibration_rows != DEFAULT_GROUND_ROWS:

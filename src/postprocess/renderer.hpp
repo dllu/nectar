@@ -54,7 +54,9 @@ class Renderer {
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
     void render(const Tile& tile, uint16_t* linear, float* green);
-    void display(const Display& strip, uint8_t* bgr);
+    // Optionally return the same denoised samples before JPEG development.
+    // The linear output can reuse the input strip's storage.
+    void display(const Display& strip, uint8_t* bgr, uint16_t* linear = nullptr);
 
    private:
     std::unique_ptr<Workspace> work;

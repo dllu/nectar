@@ -171,13 +171,16 @@ class CudaRenderer:
             yield chunk, dest
             del out, dest
 
-    def display(self, camera, balance, profile, *, neutral_reference, denoise="nlm"):
-        """Develop oriented DNG samples. Off and Wiener modes are comparison controls."""
+    def display(self, camera, balance, profile, *, neutral_reference, denoise="nlm",
+                denoise_in_place=False):
+        """Develop camera RGB, optionally replacing it with the filtered linear counts."""
         # Keep the full row searchable. Sharpening needs eight rows of
         # context, the two Wiener passes six, and the patch two more.
         halos = {"off": 8, "wiener": 14, "nlm": 16}
         if denoise not in halos:
             raise ValueError("denoise must be off, wiener or nlm")
+        if denoise_in_place and (camera.dtype != np.uint16 or not camera.flags.writeable):
+            raise ValueError("linear output requires writable uint16 camera samples")
         halo = halos[denoise]
         opts = dict(
             denoise=denoise,
@@ -199,14 +202,30 @@ class CudaRenderer:
             return bgr
         budget = self.DISPLAY_PIXELS // camera.shape[1]
         rows = min(self.DISPLAY_ROWS, max(1, budget - 2 * halo))
+        if denoise_in_place:
+            strip = np.empty_like(camera[:rows + 2 * halo], order="C")
+            previous = None
         # Start with a full strip so the workspace only grows once.
         y = 0
         while y < len(camera):
             top = max(0, y - halo)
             bottom = min(top + rows + 2 * halo, len(camera))
             end = bottom if bottom == len(camera) else bottom - halo
-            tile = np.ascontiguousarray(camera[top:bottom])
-            developed = self.device.display(tile, opts)
-            bgr[y:end] = developed[y - top:end - top]
+            interior = slice(y - top, end - top)
+            if denoise_in_place:
+                # The top halo in camera is already filtered. Keep its original
+                # samples, even when the strip advances by less than one halo.
+                tile = strip[:bottom - top]
+                if previous is not None:
+                    tile[:y - top] = previous
+                tile[y - top:] = camera[y:bottom]
+                if end < len(camera):
+                    previous = tile[end - top - halo:end - top].copy()
+            else:
+                tile = np.ascontiguousarray(camera[top:bottom])
+            developed = self.device.display(tile, opts, denoise_in_place)
+            bgr[y:end] = developed[interior]
+            if denoise_in_place:
+                camera[y:end] = tile[interior]
             y = end
         return bgr

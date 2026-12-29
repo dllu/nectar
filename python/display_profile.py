@@ -1,4 +1,4 @@
-"""Meter one JPEG development profile for all rows of a line scan."""
+"""Meter camera noise and JPEG development for all rows of a line scan."""
 
 from dataclasses import dataclass, replace
 

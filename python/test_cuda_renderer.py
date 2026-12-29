@@ -117,7 +117,7 @@ class CudaRendererTest(unittest.TestCase):
 
     def test_display_strips(self):
         gpu = self.renderer()
-        gpu.DISPLAY_PIXELS = 51 * 823
+        gpu.DISPLAY_PIXELS = 43 * 823  # Advance by less than the 16-row overlap.
         balance = np.array([1.2, 1, 0.8], dtype=np.float32)
         camera = self.rng.integers(0, 18000, (157, 823, 3), dtype=np.uint16)
         neutral = p.NeutralReference.from_shadow(
@@ -125,13 +125,19 @@ class CudaRendererTest(unittest.TestCase):
             shadow_chroma_threshold=2000,
         )
         profile = p.DisplayProfile(100, 15000, (6, 3, 5), (4900, 4761, 3844), 0.22)
+        whole = self.renderer()
+        whole.DISPLAY_ROWS = len(camera)
+        expected_linear = camera.copy()
+        whole.display(expected_linear, balance, profile, neutral_reference=None,
+                      denoise_in_place=True)
         for ref in (None, neutral):
             kwargs = dict(neutral_reference=ref)
-            whole = self.renderer()
-            whole.DISPLAY_ROWS = len(camera)
             expected = whole.display(camera, balance, profile, **kwargs)
-            got = gpu.display(camera, balance, profile, **kwargs)
+            np.testing.assert_array_equal(gpu.display(camera, balance, profile, **kwargs), expected)
+            linear = camera.copy()
+            got = gpu.display(linear, balance, profile, denoise_in_place=True, **kwargs)
             np.testing.assert_array_equal(got, expected)
+            np.testing.assert_array_equal(linear, expected_linear)
 
     def test_spline_steps_and_extrapolation(self):
         knots = np.array([60, 900, 1400, 1850], dtype=float)

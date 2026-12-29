@@ -193,12 +193,18 @@ void denoise(Workspace& w, Display d, float* pilot, float2* features) {
     nonlocal_means<<<grid, queries>>>(d, features, columns.Current(), pilot);
 }
 
-__global__ void color(Display d, float* pixels) {
+__global__ void color(Display d, float* pixels, uint16_t* linear) {
     int i = (blockIdx.x * blockDim.x + threadIdx.x) * 3;
     if (i >= 3 * d.width * d.height) return;
     float v[3];
     for (int c = 0; c < 3; ++c)
         v[c] = d.denoise == Display::Denoise::Off ? d.rgb[i + c] : pixels[i + c];
+    // All neighborhood reads are complete. Reuse the uploaded camera strip
+    // for the DNG and keep full precision for the JPEG in registers.
+    if (linear) {
+        for (int c = 0; c < 3; ++c)
+            linear[i + c] = __float2uint_rn(fminf(65535, fmaxf(0, v[c])));
+    }
     if (d.correct_neutral) {
         float level = 0, peak = 0, total = 0, max_lift = 0;
         for (int c = 0; c < 3; ++c) level = fmaxf(level, v[c] / d.neutral[c]);
@@ -261,14 +267,15 @@ __global__ void encode(Display d, const float* rgb, const float2* tmp, uint8_t* 
 }
 }  // namespace
 
-void Renderer::display(const Display& strip, uint8_t* bgr) {
+void Renderer::display(const Display& strip, uint8_t* bgr, uint16_t* linear) {
     auto& w = *work;
     w.cursor = 0;
     Display d = strip;
     int pixels = d.width * d.height, count = 3 * pixels;
     constexpr int n = 256;
     int blocks = (count + n - 1) / n;
-    d.rgb = w.upload(d.rgb, count);
+    auto camera = w.upload(d.rgb, count);
+    d.rgb = camera;
     auto rgb = w.allocate<float>(count);
     auto tmp = w.allocate<float2>(count);
     auto output = w.allocate<uint8_t>(count);
@@ -278,10 +285,12 @@ void Renderer::display(const Display& strip, uint8_t* bgr) {
         wiener<true><<<grid, span>>>(d, tmp, rgb);
         if (d.denoise == Display::Denoise::NLM) denoise(w, d, rgb, tmp);
     }
-    color<<<(pixels + n - 1) / n, n>>>(d, rgb);
+    color<<<(pixels + n - 1) / n, n>>>(d, rgb, linear ? camera : nullptr);
     blur_rows<<<blocks, n>>>(d, rgb, tmp);
     encode<<<blocks, n>>>(d, rgb, tmp, output);
     check(cudaGetLastError());
     check(cudaMemcpy(bgr, output, count, cudaMemcpyDeviceToHost));
+    if (linear)
+        check(cudaMemcpy(linear, camera, count * sizeof(*linear), cudaMemcpyDeviceToHost));
 }
 }  // namespace nectar

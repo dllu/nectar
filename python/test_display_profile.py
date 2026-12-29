@@ -152,9 +152,16 @@ class DisplayProfileTest(unittest.TestCase):
         gpu = renderer()
         for mode, reference in (("wiener", pilot), ("nlm", filtered)):
             with self.subTest(mode=mode):
+                linear = camera.copy()
                 result = gpu.display(
-                    camera, balance, profile, neutral_reference=None, denoise=mode
+                    linear, balance, profile, neutral_reference=None, denoise=mode,
+                    denoise_in_place=True,
                 )
+                # CPU and GPU summation can change which near-tied patches
+                # fall just inside the 32-candidate cutoff.
+                error = np.abs(linear.astype(float) - np.rint(reference))
+                self.assertLessEqual(error.max(), 5 if mode == "nlm" else 1)
+                self.assertLess(error.mean(), 0.01)
                 expected = gpu.display(
                     np.uint16(np.rint(reference)), balance, profile,
                     neutral_reference=None, denoise="off",

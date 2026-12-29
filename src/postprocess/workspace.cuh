@@ -40,7 +40,7 @@ struct Workspace {
     }
 
     template <typename T>
-    const T* upload(const T* source, size_t count) {
+    T* upload(const T* source, size_t count) {
         if (!source) return nullptr;
         auto target = allocate<T>(count);
         check(cudaMemcpy(target, source, count * sizeof(T), cudaMemcpyHostToDevice));

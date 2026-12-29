@@ -106,6 +106,14 @@ class ProgressTest(unittest.TestCase):
         args = preview._parse_args([])
         self.assertEqual(args.output_dir, preview.DEFAULT_OUTPUT_DIR)
 
+    def test_dng_denoising_can_be_disabled(self):
+        self.assertTrue(preview._parse_args([]).denoise_dng)
+        with TemporaryDirectory() as root, patch.object(preview, "process_preview") as process:
+            preview.main(["--no-denoise-dng", root])
+            process.assert_called_once_with(
+                Path(root), output_dir=preview.DEFAULT_OUTPUT_DIR, denoise_dng=False,
+            )
+
     def test_output_flip_defaults_to_the_camera_mount_era(self):
         self.assertFalse(
             preview.resolve_flip_output_180(Path("2025-12-31-23-59-59"))

@@ -177,8 +177,8 @@ The native renderer reads Raw16 tiles, subtracts measured dark offsets,
 applies flat-field, column and row corrections, compensates pitch and skew,
 integrates the moving aperture, and fuses the aligned green taps. It recovers
 legacy clipped shadows before quantizing linear camera RGB. A second pass
-handles adaptive noise reduction, color, sharpening and sRGB encoding
-for JPEGs. Neighboring samples extend across tile boundaries. Python still
+denoises the linear samples for both exports and applies color, sharpening
+and sRGB encoding to JPEGs. Neighboring samples extend across tile boundaries. Python still
 coordinates the job, estimates calibration and motion models, fits splines
 and annotations with SciPy, and handles metadata, encoding and file replacement.
 Small floating-point differences in speed estimates can shift the precise
@@ -188,7 +188,7 @@ Pass `--profile` to print elapsed time and cumulative Raw16 read calls and
 bytes at each stage. The counts include reads served by the operating
 system's page cache. Run one job at a time on the Jetson. A command with
 multiple captures processes them in sequence. One background writer saves
-the DNG while the GPU develops the same pixels, then encodes the row JPEG
+the DNG while the stack preview is reduced, then encodes the row JPEG
 as the next row is sampled. Stack rows use a temporary file with explicit
 writes and a sequential read for the final JPEG encode.
 
@@ -367,16 +367,20 @@ keeps its most recently modified sidecar per chunk. Choose a separate
 ## Color and linear DNGs
 
 The linear DNG stores the three reconstructed 16-bit camera channels after
-demosaicing, motion correction and automatic shadow recovery. The original sensor mosaic is in the
-`.bin` frames. The exporter records the estimated or reference white balance
+demosaicing, motion correction, automatic shadow recovery and denoising.
+Use `--no-denoise-dng` to save the reconstruction before denoising, for
+example to apply a different filter in a raw developer. This leaves both
+JPEG sizes unchanged. The original sensor mosaic is in the `.bin` frames.
+The exporter records the estimated or reference white balance
 in `AsShotNeutral` as an editable starting point for raw developers. Changing
 it in a raw developer leaves the stored samples intact. The exporter does
 not apply white balance, a tone curve or display sharpening to the DNG.
 The D65 color matrix includes the sensor's
 unequal daylight response, while the forward matrix takes white-balanced
-camera RGB to D50 XYZ. To make the JPEG, the exporter denoises the DNG's
-16-bit samples, applies any explicit color reference, white balance, and
-camera profile, then sharpens, scales the exposure, and encodes sRGB. The
+camera RGB to D50 XYZ. Both exports share one denoising pass. The DNG
+rounds the result to 16-bit counts. JPEG development uses the floating-point
+result directly, applies any explicit color reference, white balance and
+camera profile, then sharpens, scales the exposure and encodes sRGB. The
 individual JPEGs and stack retain full-resolution chroma (4:4:4, quality 99).
 To derive the nominal profile,
 we combined the published sensor quantum efficiency and solid RGB filter
@@ -412,7 +416,7 @@ linear DNG and used for both JPEG sizes. Use `--no-auto-shadow` to disable
 automatic recovery in all three outputs. An explicit color reference takes
 precedence and retains its JPEG-only correction and DNG white balance metadata.
 
-### Automatic JPEG development
+### Denoising and automatic JPEG development
 
 All captures use the same processing steps. The exposure pass samples up
 to 48 evenly spaced frames, using small squares of neighboring sites of the
@@ -422,8 +426,10 @@ The median absolute difference at several brightness levels estimates
 how the noise variance changes with signal. A matching lens-cap profile
 supplies the read noise when available.
 
-One noise estimate covers the entire train. The processor accounts for
-green fusion and the typical resampling aperture. A local Wiener filter
+The processor adjusts the noise model for green fusion and the median
+resampling radius across the train. This approximates the reduction in
+noise from combining exposures. Local speed changes and correlations
+between adjacent output columns can affect its accuracy. A local Wiener filter
 compares measured noise with the variation in each 21 by 7 window and
 estimates how visible the grain will be after white balance and exposure.
 
@@ -445,7 +451,7 @@ image has a smooth surface. See the [capture comparisons and timings](python/exp
 The 98th and 99.9th percentiles determine how gradually highlights approach
 white. The transition widens when there is more detail above the nominal
 white point. Both the full-size and stacked JPEGs use these adjustments.
-The linear DNG keeps its original reconstruction. Older commands containing
+The DNG retains the linear highlight values. Older commands containing
 `--low-light` continue to work and get the same automatic processing.
 
 The same CR400AF-AZ cab at 60% zoom shows the result on a dim capture
